@@ -3,6 +3,7 @@ build/
 dist/
 *.spec
 *.bin
+!profile/*.bin
 *.key
 *.exe
 *.log*

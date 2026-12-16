@@ -32,6 +32,7 @@ class App:
         self.logger=logging.getLogger('ice'); self.logger.setLevel(logging.INFO);self.logger.addHandler(self.handler)
         root.title('雪筑连营  ·  '+up.VERSION); root.resizable(False,False);root.configure(bg=BG)
         root.protocol('WM_DELETE_WINDOW',self.close)
+        self.apply_pending_profile()
         body=tk.Frame(root,bg=BG,padx=19,pady=17);body.pack()
         self.state=tk.StringVar(value='就绪')
         tk.Label(body,textvariable=self.state,bg=BG,fg=INK,font=('Microsoft YaHei UI',10,'bold'),anchor='w',width=32).grid(row=0,column=0,columnspan=2,sticky='ew',pady=(0,10))
@@ -43,6 +44,22 @@ class App:
         button('保存日志',self.save,2,0);self.update_btn=button('检查更新',lambda:self.check(True),2,1)
         self.bar=ttk.Progressbar(body,maximum=100); self.body=body
         root.after(50,self.tick);root.after(400,lambda:self.check(False))
+
+    def apply_pending_profile(self):
+        incoming=up.HOME/'profile.incoming.zip'
+        if not incoming.exists():return
+        try:
+            import baseline as pf
+            cfg=up.config()
+            mode=cfg.get('profile_mode','merge')
+            if mode not in ('merge','replace','init-only'):
+                mode='merge'
+            applied=pf.apply_archive(incoming,up.HOME,mode)
+            self.emit('学习经验已更新（'+mode+'）：'+'，'.join(f'{n} {c}条' for n,c,_ in applied))
+        except Exception as exc:
+            self.emit('学习经验更新失败，已保留原文件：'+str(exc))
+        finally:
+            incoming.unlink(missing_ok=True)
 
     def post(self,*event): self.events.put(event)
     def emit(self,line):
@@ -140,8 +157,8 @@ class App:
         self.bar.grid(row=3,column=0,columnspan=2,sticky='ew',pady=7)
         def work():
             try:
-                dest=up.download(cfg,info,lambda s:self.post('status','下载更新 · '+s),lambda p:self.post('progress',p))
-                self.post('install',dest)
+                dest,prof=up.download(cfg,info,lambda s:self.post('status','下载更新 · '+s),lambda p:self.post('progress',p))
+                self.post('install',dest,prof)
             except Exception as e:self.post('message',True,str(e))
         threading.Thread(target=work,daemon=True).start()
 
@@ -175,7 +192,7 @@ class App:
                     self.reset_update();self.logger.info(a[1])
                     if a[0]:messagebox.showinfo('检查更新',a[1])
             elif kind=='install':
-                try:up.install(a[0]);self.root.destroy();return
+                try:up.install(a[0],a[1] if len(a)>1 else None);self.root.destroy();return
                 except Exception as e:self.reset_update();messagebox.showerror('更新失败',str(e))
         self.root.after(45,self.tick)
 

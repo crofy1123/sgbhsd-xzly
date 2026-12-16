@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from nacl.signing import VerifyKey
 
-VERSION='2.1.0'
+VERSION='2.2.0'
 HOME=Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent
 CONFIG=HOME/'config.json'
 
@@ -28,7 +28,12 @@ def version(s):
 
 
 def payload(name,v,size,digest):
+    # 保持原格式：旧版客户端仍能验证新清单并下载新 EXE。
     return f'IceDesk|{name}|{v}|{size}|{digest}'.encode()
+
+
+def profile_payload(name,v,size,digest):
+    return f'IceDesk-profile|{name}|{v}|{size}|{digest}'.encode()
 
 
 def sources(cfg,url,operation,notice):
@@ -57,7 +62,14 @@ def check(cfg,notice):
             raise ValueError('发布清单格式错误')
         if not cfg.get('public_key'):
             raise ValueError('请配置发布签名公钥 public_key')
-        VerifyKey(bytes.fromhex(cfg['public_key'])).verify(payload(name,v,size,sha),bytes.fromhex(info['signature']))
+        key=VerifyKey(bytes.fromhex(cfg['public_key']))
+        key.verify(payload(name,v,size,sha),bytes.fromhex(info['signature']))
+        prof=info.get('profile')
+        if prof:
+            ps=prof['size'];pd=prof['sha256']
+            if not isinstance(ps,int) or not 0<ps<=32*1024**2 or not re.fullmatch('[0-9a-f]{64}',pd):
+                raise ValueError('基线清单格式错误')
+            key.verify(profile_payload(name,v,ps,pd),bytes.fromhex(prof['signature']))
         return info if version(v)>version(VERSION) else None
     return sources(cfg,f'https://github.com/{name}/releases/latest/download/latest.json',parse,notice)
 
@@ -75,10 +87,26 @@ def download(cfg,info,notice,progress):
         if count!=info['size'] or digest.hexdigest()!=info['sha256']:
             raise ValueError('更新包完整性校验失败')
         return dest
-    return sources(cfg,f"https://github.com/{repo(cfg)}/releases/download/v{info['version']}/IceDesk.exe",fetch,notice)
+    exe=sources(cfg,f"https://github.com/{repo(cfg)}/releases/download/v{info['version']}/IceDesk.exe",fetch,notice)
+    prof=None
+    if info.get('profile'):
+        pdest=HOME/'IceDesk.profile.part'
+        def fetch_profile(resp):
+            d=hashlib.sha256();count=0
+            with pdest.open('wb') as out:
+                while chunk:=resp.read(128*1024):
+                    count+=len(chunk)
+                    if count>info['profile']['size']:
+                        raise ValueError('基线包过大')
+                    d.update(chunk);out.write(chunk);progress(100*count/info['profile']['size'])
+            if count!=info['profile']['size'] or d.hexdigest()!=info['profile']['sha256']:
+                raise ValueError('基线包完整性校验失败')
+            return pdest
+        prof=sources(cfg,f"https://github.com/{repo(cfg)}/releases/download/v{info['version']}/profile.zip",fetch_profile,notice)
+    return exe,prof
 
 
-def install(dest):
+def install(dest,prof=None):
     exe=Path(sys.executable)
     if not getattr(sys,'frozen',False):
         raise ValueError('源码模式请重新构建应用')
@@ -86,6 +114,8 @@ def install(dest):
     os.replace(exe,backup)
     try:
         os.replace(dest,exe)
+        if prof:
+            os.replace(prof,HOME/'profile.incoming.zip')
         subprocess.Popen([str(exe)],env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))
     except Exception:
         os.replace(backup,exe)

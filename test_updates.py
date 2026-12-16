@@ -17,7 +17,8 @@ class UpdateTest(unittest.TestCase):
         calls=[];progress=[]
         with tempfile.TemporaryDirectory() as tmp,patch.object(u,'HOME',Path(tmp)),patch.object(u,'urlopen',side_effect=[OSError(),Response(json.dumps(info).encode()),OSError(),Response(blob)]):
             self.assertEqual(u.check(cfg,calls.append),info)
-            self.assertEqual(u.download(cfg,info,calls.append,progress.append).read_bytes(),blob)
+            exe,prof=u.download(cfg,info,calls.append,progress.append)
+            self.assertEqual(exe.read_bytes(),blob);self.assertIsNone(prof)
             self.assertEqual(progress[-1],100);self.assertEqual(len(calls),4)
         info['version']='9.2.2'
         with patch.object(u,'urlopen',side_effect=lambda *a,**k:Response(json.dumps(info).encode())):
