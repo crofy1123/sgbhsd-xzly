@@ -1,0 +1,15 @@
+__pycache__/
+build/
+dist/
+*.spec
+*.bin
+*.key
+*.exe
+*.log*
+*.part
+ice_checkpoint.json*
+ice_diagnostics/
+logs/
+.venv/
+*.bak
+latest.json

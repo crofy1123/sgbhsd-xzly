@@ -1,0 +1,10 @@
+pyinstaller==6.22.3
+pynacl==1.6.2
+numpy==2.2.6
+pillow==12.3.0
+opencv-python==5.1.0.95
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.23.2
+pywin32==312
+pywinauto==0.6.9
+websocket-client==1.9.2
