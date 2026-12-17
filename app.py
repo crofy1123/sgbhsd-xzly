@@ -34,6 +34,7 @@ class App:
         root.protocol('WM_DELETE_WINDOW',self.close)
         self.apply_pending_profile()
         body=tk.Frame(root,bg=BG,padx=19,pady=17);body.pack()
+        tk.Label(body,text='请将游戏保持在雪筑连营界面',bg=BG,fg=BLUE,font=('Microsoft YaHei UI',10,'bold')).grid(row=4,column=0,columnspan=2,pady=(9,0))
         self.state=tk.StringVar(value='就绪')
         tk.Label(body,textvariable=self.state,bg=BG,fg=INK,font=('Microsoft YaHei UI',10,'bold'),anchor='w',width=32).grid(row=0,column=0,columnspan=2,sticky='ew',pady=(0,10))
         def button(text,fn,r,c,color='white',fg=INK):
@@ -80,6 +81,7 @@ class App:
         self.cancel.clear();self.running=True;self.state.set('程序已接管鼠标，请勿移动鼠标');self.overlay()
         self.emit('程序已接管鼠标，请勿移动鼠标 · F9 停止')
         self.start_btn.config(state='disabled');self.stop_btn.config(state='normal');self.update_btn.config(state='disabled')
+        self.emit('请将游戏保持在雪筑连营界面')
         self.emit('开始运行 '+up.VERSION)
         try:
             self.trace_id=uuid.uuid4().hex[:12]
