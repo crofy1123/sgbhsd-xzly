@@ -677,7 +677,9 @@ class Desktop:
         win.dpi_aware()
         self.u=ctypes.windll.user32
         hint='三国冰河时代'
-        self.hwnd=win.find_window(hint)
+        import game_window as windows
+        self.windows=windows
+        self.hwnd,self.mode=windows.select_game()
         if not self.hwnd:
             # 不遍历点击其他页面，仅选中标题匹配的浏览器标签。
             from pywinauto import Desktop as UI
@@ -695,7 +697,7 @@ class Desktop:
             win.activate(self.hwnd)
             tab.iface_selection_item.Select()
         win.activate(self.hwnd)
-        if not self.u.IsZoomed(self.hwnd):
+        if self.mode=='web' and not self.u.IsZoomed(self.hwnd):
             self.u.ShowWindow(self.hwnd,3)
         self.box=win.client_box(self.hwnd)
         for _ in range(12):
@@ -705,19 +707,19 @@ class Desktop:
                 break
             self.box=current
         self.guard()
-        print('已定位游戏窗口，客户区',self.box,'F9 停止',flush=True)
+        self.frame=self.windows.frame_size(self.mode,*self.box[2:])
+        trace('window',mode=self.mode,client=self.box,frame=self.frame)
+        print('已定位微信小程序' if self.mode=='wechat' else '已定位网页版','客户区',self.box,'识别尺寸',self.frame,'F9 停止',flush=True)
 
     def guard(self):
         if getattr(self,'cancel',None) and self.cancel.is_set():
             raise SystemExit('已停止')
         if time.time() >= getattr(self,'stop_at',float('inf'))-3:
             raise SystemExit('到达截止保护时间，停止操作')
-        title=ctypes.create_unicode_buffer(512)
-        self.u.GetWindowTextW(self.hwnd,title,512)
         if self.u.GetAsyncKeyState(0x78)&0x8001:
             raise SystemExit('F9 已停止')
-        if (self.hwnd!=self.u.GetForegroundWindow() or '三国冰河时代' not in title.value
-            or not any(s in title.value for s in ('Edge','Chrome')) or self.win.client_box(self.hwnd)!=self.box):
+        if (self.hwnd!=self.u.GetForegroundWindow() or self.windows.kind(self.hwnd)!=self.mode
+            or self.win.client_box(self.hwnd)!=self.box):
             raise SystemExit('游戏不在前台、标题不匹配或窗口移动，停止')
 
     def capture(self):
@@ -725,13 +727,19 @@ class Desktop:
         x,y,w,h=self.box
         im=ImageGrab.grab((x,y,x+w,y+h),all_screens=True)
         self.guard()
-        return cv2.cvtColor(np.asarray(im),cv2.COLOR_RGB2BGR)
+        bgr=cv2.cvtColor(np.asarray(im),cv2.COLOR_RGB2BGR)
+        return bgr if self.frame==(w,h) else cv2.resize(bgr,self.frame,interpolation=cv2.INTER_LINEAR)
 
     def send(self,src,dst=None):
         x,y,w,h=self.box
-        for a,b in (src,dst or src):
-            if not (0<a<w and 0<b<h):
-                raise SystemExit('鼠标坐标越界')
+        src=self.windows.physical(src,(w,h),self.frame)
+        dst=self.windows.physical(dst,(w,h),self.frame)
+        if self.mode=='wechat':
+            gui=self.windows.gui
+            for a,b in (src,dst or src):
+                if gui.GetAncestor(gui.WindowFromPoint((x+a,y+b)),2)!=self.hwnd:
+                    raise SystemExit('微信游戏窗口被遮挡，已停止')
+        trace('input_target',mode=self.mode,origin=(x,y),src=src,dst=dst)
         self.guard()
         if self.u.GetAsyncKeyState(1)&0x8000:
             raise SystemExit('鼠标正被占用')
@@ -785,7 +793,7 @@ def next_button(im,words):
     return None
 
 
-def result(desktop,ocr,can_start,memory=None):
+def result(desktop,ocr,can_start,memory=None,*,resuming=False):
     # 奖励浮层出现时按钮仍可能移动；只重试识别，不重试点击。
     previous=None
     why=[]
@@ -793,7 +801,7 @@ def result(desktop,ocr,can_start,memory=None):
         im=desktop.capture()
         if not reward_colors(im):
             if not why and not getattr(desktop,'reward_pending',False):
-                return ordinary_result(desktop,ocr,can_start,memory)
+                return ordinary_result(desktop,ocr,can_start,memory,resuming=resuming)
             previous=None
             why.append('奖励页颜色暂时消失')
         else:
@@ -827,7 +835,7 @@ def result(desktop,ocr,can_start,memory=None):
     raise SystemExit('奖励页连续复核仍未确认下一关，保留断点，不点击')
 
 
-def ordinary_result(desktop,ocr,can_start,memory=None):
+def ordinary_result(desktop,ocr,can_start,memory=None,*,resuming=False):
     # 只在看不到有效棋盘时检查结算页，两次文字及位置一致才点击。
     previous=None
     for _ in range(2):
@@ -842,9 +850,10 @@ def ordinary_result(desktop,ocr,can_start,memory=None):
             if conf>.9:
                 cx,cy=np.mean(poly,axis=0)
                 words.setdefault(''.join(text.split()),[]).append((round(cx)+x,round(cy)))
-        label=action(words,can_start)
-        trace('ocr',action=label,can_start=can_start,labels={t:words[t] for t in words if t in ('开始挑战','重新挑战','退出','下一关','挑战失败','获得奖励','返回主页')})
-        failed=any(t in ''.join(words) for t in ('挑战失败','闯关失败','游戏失败','关卡失败'))
+        failed=any(t in ''.join(words) for t in ('挑战失败','闯关失败','游戏失败','关卡失败','无处放置'))
+        allowed=can_start and not failed and not any(t in ''.join(words) for t in ('获得奖励','下一关','返回主页'))
+        label=action(words,allowed)
+        trace('ocr',action=label,can_start=allowed,resuming=resuming,labels={t:words[t] for t in words if t in ('开始挑战','重新挑战','退出','下一关','挑战失败','获得奖励','返回主页') or '剩余挑战次数' in t})
         if label=='win' and failed:
             return None,None
         next_pt=next_button(im,words)
@@ -852,7 +861,7 @@ def ordinary_result(desktop,ocr,can_start,memory=None):
             current=('下一关',next_pt)
         elif label=='win':
             current=('win',None)
-        elif failed and not can_start:
+        elif failed and (not can_start or resuming):
             # 失败确认与重开权限分离；没有免费按钮也可学习，绝不点击未知选项。
             pt=words[label][0] if label and len(words[label])==1 else None
             current=(label,pt) if pt and pt[1]>=h*.45 else ('loss',None)
@@ -1382,6 +1391,8 @@ def run(args):
     desktop=None if args.image else Desktop()
     if desktop:
         desktop.cancel=cancel
+        if desktop.mode=='wechat' and getattr(args,'on_window',None):
+            args.on_window(desktop.box)
     vision=None
     if cp:
         desktop.cp=cp
@@ -1416,7 +1427,9 @@ def run(args):
             verified=None
         if not st:
             if desktop and ocr:
-                label,pt=result(desktop,ocr,can_start and not resuming,history)
+                label,pt=result(desktop,ocr,can_start,history,resuming=resuming)
+                if resuming and label=='开始挑战':
+                    print('双帧确认已返回开始页，清除旧断点，开始新挑战',flush=True)
                 if label:
                     cp.clear()
                     if vision:
