@@ -82,16 +82,16 @@ class VisualMemory:
         if len(labels)==1 and len({rows[i][1] for i in ids})>=3:
             return next(iter(labels))
 
-    def inspect(self,p,gray,hsv,gem,b,sx):
+    def inspect(self,p,gray,hsv,gem,b,sx,ty=854):
         bx,by,bw,bh=b
         w,h=p['w'],p['h']
-        if abs(bx+bw/2-sx)>6 or abs(by+bh/2-854)>6:
+        if abs(bx+bw/2-sx)>6 or abs(by+bh/2-ty)>6:
             return
         samples={}; edits=[]
         for v in range(h):
             for u in range(w):
                 a=tile_features(gray,hsv,gem,round(bx+(u+.5)*bw/w),round(by+(v+.5)*bh/h))
-                z=tile_features(gray,hsv,gem,round(sx+43*(u+.5-w/2)),round(854+43*(v+.5-h/2)))
+                z=tile_features(gray,hsv,gem,round(sx+43*(u+.5-w/2)),round(ty+43*(v+.5-h/2)))
                 if not a or not z:
                     return
                 samples[u,v]=a
@@ -170,7 +170,7 @@ def recognize(img,why=None,expected=None,vision=None):
     # 统一到标定分辨率，裁掉两侧浏览器界面。棋盘检测框包含外沿。
     scale = 723/w
     # 保持原棋盘纵向尺度，向下多取样，不把长条压缩到旧的950像素画布。
-    roi = img[y:y+round(h*974/725), x:x+w]
+    roi = img[y:y+round(h*1060/725), x:x+w]
     gray = cv2.cvtColor(cv2.resize(roi, (723,round(len(roi)*725/h))), cv2.COLOR_BGR2GRAY)
     # 彩色宝石遮挡格心；用饱和像素确认宝石，扩大采样至冰砖边缘。
     hsv=cv2.cvtColor(cv2.resize(roi,(723,len(gray))),cv2.COLOR_BGR2HSV)
@@ -188,15 +188,34 @@ def recognize(img,why=None,expected=None,vision=None):
                 return reject(f'格子亮度不明 r{j//87+1}c{i//87+1}={m:.0f}')
     if any(map(all,bd)) or any(map(all,zip(*bd))):
         return reject('满行或满列尚未消除')
-    # 槽位中心854，五格覆盖约747..962。避免把棋盘外沿和下方按钮算进来。
+    # 槽位中心ty，五格覆盖约747..962。避免把棋盘外沿和下方按钮算进来。
     boxes = plan.find_blocks(gray,(0,0,723,725),tray_offsets=(14,244))
+    def tray_center(items):
+        return round(float(np.median([by+bh/2 for _,by,_,bh in items]))) if items else 854
+    ty = tray_center(boxes)
+    # 微信窗口纵横比不同时，托盘相对棋盘的纵向位置会变化。按检测到的轮廓自适应托盘中心。
+    for _ in range(3):
+        if not boxes:
+            break
+        upper=max(244,ty-610)
+        if upper<=244:
+            break
+        more=plan.find_blocks(gray,(0,0,723,725),tray_offsets=(14,upper))
+        if not more:
+            break
+        new=tray_center(more)
+        boxes=more
+        if abs(new-ty)<=1:
+            ty=new
+            break
+        ty=new
     if trace_sink:
         diagnostics['raw_boxes']=list(boxes)
         diagnostics['gray']= [[round(float(gray[y-16:y+16,x-16:x+16].mean())) for x in centers] for y in centers]
     for idx,(bx,by,bw,bh) in enumerate(boxes):
-        if not (33<=bw<=53 and bh>=180 and abs(by+bh/2-854)<=15):
+        if not (33<=bw<=53 and bh>=180 and abs(by+bh/2-ty)<=15):
             continue
-        rect=(round(bx+bw/2-21.5),747,43,215)
+        rect=(round(bx+bw/2-21.5),ty-107,43,215)
         probe=plan.read_block(gray,rect,ratio=.95,sd_min=3.7)
         if probe and probe['n']==5:
             means=[row[0] for row in probe['means']]
@@ -206,16 +225,56 @@ def recognize(img,why=None,expected=None,vision=None):
     # 宝石不是白色：先按宝石中心和整格纹理复核，避免白块候选裁掉两翼。
     anchored_cards={}
     for sx in (121,362,603):
-        _,_,stats,centroids=cv2.connectedComponentsWithStats(gem[746:963,sx-111:sx+111].astype(np.uint8))
-        anchors=[(cx+sx-111,cy+746) for (_,_,ww,hh,area),(cx,cy) in zip(stats[1:],centroids[1:])
+        _,_,stats,centroids=cv2.connectedComponentsWithStats(gem[ty-108:ty+109,sx-111:sx+111].astype(np.uint8))
+        anchors=[(cx+sx-111,cy+(ty-108)) for (_,_,ww,hh,area),(cx,cy) in zip(stats[1:],centroids[1:])
                  if area>=100 and 12<=ww<=36 and 12<=hh<=36]
         if not anchors:
             continue
+        # 只剩一张牌时，雪地吞掉白冰上沿会带偏 ty。以中间宝石独立校准竖三格。
+        local=[b for b in boxes if abs(b[0]+b[2]/2-sx)<111]
+        # 两端宝石相距两格时，用中点复核白冰，避免轮廓偏移导致中间断开。
+        if len(anchors)==2 and len(local)==1:
+            (x1,y1),(x2,y2)=sorted(anchors,key=lambda pt:pt[1])
+            ax,ay=round((x1+x2)/2),round((y1+y2)/2)
+            bx,by,bw,bh=local[0]
+            if (abs(x1-x2)<=5 and abs(y2-y1-86)<=6 and abs(ax-sx)<=5 and abs(ay-ty)<=12
+                    and abs(bx+bw/2-ax)<=6 and abs(by+bh/2-ay)<=10 and 33<=bw<=54 and 117<=bh<=141):
+                mid=np.s_[ay-11:ay+11,ax-11:ax+11]
+                tile=gray[mid]
+                if (224<tile.mean()<245 and 3<tile.std()<10 and hsv[mid][:,:,1].mean()<45
+                        and gem[mid].mean()<.04 and all(gem[cy-11:cy+11,ax-11:ax+11].mean()>.35
+                        for cy in (ay-43,ay+43))):
+                    rect=(ax-21,ay-64,43,129)
+                    anchored_cards[sx]=(rect,[(0,0),(0,1),(0,2)],[(0,0),(0,2)])
+                    boxes[boxes.index(local[0])]=rect
+                    diagnostics.setdefault('vertical3_pair',[]).append((sx,ty,ax,ay))
+                    continue
+        if len(anchors)==1 and len(local)==1:
+            ax,ay=map(round,anchors[0])
+            bx,by,bw,bh=local[0]
+            if (abs(ax-sx)<=5 and abs(ay-ty)<=16 and abs(bx+bw/2-ax)<=6
+                    and 33<=bw<=54 and 109<=bh<=141 and abs(by+bh/2-ay)<=16
+                    and gem[ay-11:ay+11,ax-11:ax+11].mean()>.35):
+                def white_ice(cx,cy):
+                    region=np.s_[cy-11:cy+11,cx-11:cx+11]
+                    tile=gray[region]
+                    return (tile.shape==(22,22) and 224<tile.mean()<245 and 3<tile.std()<10
+                            and hsv[region][:,:,1].mean()<45 and gem[region].mean()<.04)
+                ends=[gray[cy-11:cy+11,ax-11:ax+11] for cy in (ay-43,ay+43)]
+                if (all(white_ice(ax,ay+j) for j in (-43,43))
+                        and not any(white_ice(ax,ay+j) for j in (-86,86))
+                        and not any(white_ice(ax+i,ay+j) for i in (-43,43) for j in (-43,0,43))
+                        and cv2.matchTemplate(ends[0],ends[1],cv2.TM_CCOEFF_NORMED)[0,0]>.55):
+                    rect=(ax-21,ay-64,43,129)
+                    anchored_cards[sx]=(rect,[(0,0),(0,1),(0,2)],[(0,1)])
+                    boxes[boxes.index(local[0])]=rect
+                    diagnostics.setdefault('vertical3',[]).append((sx,ty,ax,ay))
+                    continue
         # 2x2 浅蓝冰：雪花会抬高格心标准差，独立复核冰砖底边及背景中位数。
-        if any(abs(bx+bw/2-sx)<=7 and abs(by+bh/2-854)<=7 and
+        if any(abs(bx+bw/2-sx)<=7 and abs(by+bh/2-ty)<=7 and
                abs(bw-86)<=10 and abs(bh-86)<=10 for bx,by,bw,bh in boxes):
             cells=[]; jewels=[]; blank=[]
-            for v,cy in enumerate((833,876)):
+            for v,cy in enumerate((ty-21,ty+22)):
                 for u,cx in enumerate((sx-21,sx+22)):
                     region=np.s_[cy-11:cy+11,cx-11:cx+11]
                     edge=gem[cy+12:cy+20,cx-15:cx+15].mean()
@@ -228,14 +287,14 @@ def recognize(img,why=None,expected=None,vision=None):
                     elif edge<.08 and gem[region].mean()<.04 and med<190 and sat<74:
                         blank.append((u,v))
             if len(cells)==3 and len(blank)==1 and len(jewels)==len(anchors):
-                rect=(sx-43,811,86,86)
+                rect=(sx-43,ty-43,86,86)
                 anchored_cards[sx]=(rect,cells,jewels)
                 boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
                 continue
         # 竖五连末端可能与托盘按钮粘连。先验证五个格心和两侧，再替换轮廓。
-        if len(gray)>=962 and all(abs(ax-sx)<=7 for ax,ay in anchors):
+        if len(gray)>=ty+108 and all(abs(ax-sx)<=7 for ax,ay in anchors):
             jewels=[]; valid=True
-            for v,cy in enumerate(range(768,941,43)):
+            for v,cy in enumerate(range(ty-86,ty+87,43)):
                 region=np.s_[cy-11:cy+11,sx-11:sx+11]
                 patch=gray[region]
                 if (any(abs(ay-cy)<=7 for ax,ay in anchors) and
@@ -256,7 +315,7 @@ def recognize(img,why=None,expected=None,vision=None):
                     if side.mean()>220 or side.std()>6:
                         valid=False
             if valid and len(jewels)==len(anchors):
-                rect=(sx-21,747,43,215)
+                rect=(sx-21,ty-107,43,215)
                 anchored_cards[sx]=(rect,[(0,v) for v in range(5)],jewels)
                 boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
                 continue
@@ -265,7 +324,7 @@ def recognize(img,why=None,expected=None,vision=None):
         cells=[]; jewels=[]; unsure=False
         for v in range(3):
             for u in range(3):
-                cx=sx+43*(u-1); cy=854+43*(v-1)
+                cx=sx+43*(u-1); cy=ty+43*(v-1)
                 region=np.s_[cy-11:cy+11,cx-11:cx+11]
                 patch=gray[region]; mean=patch.mean(); sd=patch.std()
                 sat=hsv[region][:,:,1].mean()
@@ -283,12 +342,12 @@ def recognize(img,why=None,expected=None,vision=None):
         forms.extend({(x,i) for i in range(3)}|{(i,y) for i in range(3)}
                      for x in (0,2) for y in (0,2))
         if not unsure and len(jewels)==len(anchors) and set(cells) in forms:
-            rect=(sx-64,790,129,129)
+            rect=(sx-64,ty-64,129,129)
             anchored_cards[sx]=(rect,cells,jewels)
             boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
             continue
         for cols,rows in ((3,2),(2,3)):
-            rect=(round(sx-21.5*cols),round(854-21.5*rows),43*cols,43*rows)
+            rect=(round(sx-21.5*cols),round(ty-21.5*rows),43*cols,43*rows)
             cells=[]; jewels=[]; valid=True
             for v in range(-1,rows+1):
                 for u in range(-1,cols+1):
@@ -314,18 +373,18 @@ def recognize(img,why=None,expected=None,vision=None):
                 break
     # 雪地会吞掉白块外沿，独立检测亮色实体，按槽位中心验证后才替换。
     for center in (121,362,603):
-        if center in anchored_cards or gem[747:962,center-110:center+110].sum()>=100:
+        if center in anchored_cards or gem[ty-107:ty+108,center-110:center+110].sum()>=100:
             continue
         left=center-112
-        mask=(gray[746:944,left:center+112]>219).astype(np.uint8)
+        mask=(gray[ty-108:ty+90,left:center+112]>219).astype(np.uint8)
         _,_,stats,_=cv2.connectedComponentsWithStats(mask)
-        parts=[(left+int(u),746+int(v),int(ww),int(hh)) for u,v,ww,hh,area in stats[1:]
+        parts=[(left+int(u),ty-108+int(v),int(ww),int(hh)) for u,v,ww,hh,area in stats[1:]
                if area>=360 and ww>=21 and hh>=21]
         # 亮色相邻格可能粘连背景，直接比较槽位内所有候选网格的白格覆盖数。
         candidates=[]
         for cols in range(1,6):
             for rows in range(1,6):
-                rect=(round(center-43*cols/2),round(854-43*rows/2),43*cols,43*rows)
+                rect=(round(center-43*cols/2),round(ty-43*rows/2),43*cols,43*rows)
                 q=plan.read_block(gray,rect,sd_min=3.7)
                 if not q or q['w']!=cols or q['h']!=rows or not 224<q['ref']<245:
                     continue
@@ -339,12 +398,12 @@ def recognize(img,why=None,expected=None,vision=None):
             continue
         rx=min(t[0] for t in parts); ry=min(t[1] for t in parts)
         right=max(t[0]+t[2] for t in parts); bottom=max(t[1]+t[3] for t in parts)
-        if abs((rx+right)/2-center)>9 or abs((ry+bottom)/2-854)>12:
+        if abs((rx+right)/2-center)>9 or abs((ry+bottom)/2-ty)>12:
             continue
         ww=43*round((right-rx)/43); hh=43*round((bottom-ry)/43)
         if not ww or not hh:
             continue
-        aligned=(round(center-ww/2),round(854-hh/2),ww,hh)
+        aligned=(round(center-ww/2),round(ty-hh/2),ww,hh)
         white=plan.read_block(gray,aligned,sd_min=4.6)
         if (white and white['ref']>222 and white['w']==white['pc'] and white['h']==white['pr']
                 and all(white['means'][r][c]>220 for c,r in white['cells'])):
@@ -354,8 +413,8 @@ def recognize(img,why=None,expected=None,vision=None):
     for sx in (121,362,603):
         if any(abs(x0+ww/2-sx)<111 for x0,_,ww,_ in boxes):
             continue
-        rect=(round(sx-21.5),747,43,215)
-        if len(gray)<962:
+        rect=(round(sx-21.5),ty-107,43,215)
+        if len(gray)<ty+108:
             continue
         probe=plan.read_block(gray,rect,ratio=.95,sd_min=3.7)
         if not probe or probe['n']!=5:
@@ -364,17 +423,17 @@ def recognize(img,why=None,expected=None,vision=None):
         texture=np.array(probe['sds']).ravel()
         if min(means)<175 or np.ptp(means)>7 or np.ptp(texture)>3 or max(texture)>14:
             continue
-        patches=[gray[cy-12:cy+12,sx-12:sx+12] for cy in range(768,941,43)]
+        patches=[gray[cy-12:cy+12,sx-12:sx+12] for cy in range(ty-86,ty+87,43)]
         if any(cv2.matchTemplate(t,patches[0],cv2.TM_CCOEFF_NORMED)[0,0]<.55 for t in patches[1:]):
             continue
-        adjacent=[gray[cy-10:cy+10,col-10:col+10] for col in (sx-43,sx+43) for cy in range(768,941,43)]
+        adjacent=[gray[cy-10:cy+10,col-10:col+10] for col in (sx-43,sx+43) for cy in range(ty-86,ty+87,43)]
         if any(abs(patch.mean()-means.mean())<7 and abs(patch.std()-texture.mean())<2 for patch in adjacent):
             continue
         boxes.append(rect)
     boxes.sort()
     diagnostics['boxes']=boxes
     if trace_sink and (len(boxes)!=3 or expected is not None):
-        diagnostics['slots']=[[tile_features(gray,hsv,gem,sx+dx,854+dy) for dy in (-86,-43,0,43,86) for dx in (-86,-43,0,43,86)] for sx in (121,362,603)]
+        diagnostics['slots']=[[tile_features(gray,hsv,gem,sx+dx,ty+dy) for dy in (-86,-43,0,43,86) for dx in (-86,-43,0,43,86)] for sx in (121,362,603)]
     if not 1 <= len(boxes) <= 3:
         return reject(f'托盘检测到 {len(boxes)} 个轮廓：{boxes}')
     ps=[]
@@ -383,11 +442,11 @@ def recognize(img,why=None,expected=None,vision=None):
         # 白色手牌上沿容易和雪地融在一起。只对贴近已知槽位的短轮廓补齐。
         sx=min((121,362,603),key=lambda z:abs(z-bx-bw/2))
         # 缩放后弱边缘可能整行丢失。以槽位为中心，独立检查深蓝实体格。
-        if abs(by+bh/2-854)>10 or abs(bh-43*round(bh/43))>12:
+        if abs(by+bh/2-ty)>10 or abs(bh-43*round(bh/43))>12:
             sizes=[]
             for cols in range(1,6):
                 for rows in range(1,6):
-                    rect=(round(sx-21.5*cols),round(854-21.5*rows),43*cols,43*rows)
+                    rect=(round(sx-21.5*cols),round(ty-21.5*rows),43*cols,43*rows)
                     q=plan.read_block(gray,rect,ratio=.95,sd_min=6)
                     if not q or (q['w'],q['h'])!=(cols,rows):
                         continue
@@ -399,7 +458,7 @@ def recognize(img,why=None,expected=None,vision=None):
         # 宝石斜双格可能仅检测到一端。两对角必须分别为宝石与冰纹，另两格平滑。
         if 38<=bw<84 and 38<=bh<84:
             flags=[]
-            for yy in (833,876):
+            for yy in (ty-21,ty+22):
                 for xx in (sx-21,sx+22):
                     crop=gray[yy-10:yy+10,xx-10:xx+10]
                     if gem[yy-10:yy+10,xx-10:xx+10].mean()>.2 and crop.std()>12:
@@ -411,18 +470,18 @@ def recognize(img,why=None,expected=None,vision=None):
                     else:
                         flags.append('?')
             if ''.join(flags) in ('.IG.','.GI.','G..I','I..G'):
-                b=(sx-43,811,86,86)
+                b=(sx-43,ty-43,86,86)
                 bx,by,bw,bh=b
         tw,th=43*round(bw/43),43*round(bh/43)
         # 单边残缺接近半格时，要求另一边对齐，且两档纹理都支持完整外框。
-        aligned=(round(sx-tw/2),round(854-th/2),tw,th)
+        aligned=(round(sx-tw/2),round(ty-th/2),tw,th)
         gap=max(tw-bw,th-bh)
-        if (abs(bx+bw/2-sx)<=12 and abs(by+bh/2-854)<=12
+        if (abs(bx+bw/2-sx)<=12 and abs(by+bh/2-ty)<=12
                 and -4<=tw-bw<=21 and -4<=th-bh<=21 and gap>6):
             ax,ay,_,_=aligned
             anchored=(min(abs(bx-ax),abs(bx+bw-ax-tw))<=5 and
                       min(abs(by-ay),abs(by+bh-ay-th))<=5)
-            if gap>=20 or abs(bx+bw/2-sx)>10 or abs(by+bh/2-854)>10:
+            if gap>=20 or abs(bx+bw/2-sx)>10 or abs(by+bh/2-ty)>10:
                 q1,q2=[plan.read_block(gray,aligned,sd_min=t) for t in (4.6,5.0)]
                 if not (anchored and q1 and q2 and q1['cells']==q2['cells']
                         and q1['w']*43==tw and q1['h']*43==th):
@@ -438,7 +497,7 @@ def recognize(img,why=None,expected=None,vision=None):
         elif p and 175<=p['ref']<196:
             # 深蓝冰块纹理强，过滤亮度接近的雪地，并对齐槽位独立复核。
             p=plan.read_block(gray,b,ratio=.95,sd_min=6.0)
-            if p and abs(bx+bw/2-sx)<=4 and abs(by+bh/2-854)<=4:
+            if p and abs(bx+bw/2-sx)<=4 and abs(by+bh/2-ty)<=4:
                 grid=plan.read_block(gray,aligned,ratio=.95,sd_min=6.0)
                 if grid and grid['cells']!=p['cells']:
                     return reject(f'深蓝手牌轮廓与槽位采样不一致 {b}')
@@ -458,6 +517,19 @@ def recognize(img,why=None,expected=None,vision=None):
             if sx in anchored_cards:
                 rect,full,gems=anchored_cards[sx]
                 plain=[cell for cell in full if cell not in gems]
+            # 对角双宝石：雪花会抬高空角的纹理方差。两空角都必须是低饱和雪地，
+            # 且不存在冰砖底边；不能仅凭两颗宝石排除真实的 L 形或方块。
+            if (cols==rows==2 and len(gems)==2 and sx not in anchored_cards and
+                    gems[0][0]!=gems[1][0] and gems[0][1]!=gems[1][1]):
+                snow=[]
+                for u,v in {(0,0),(1,0),(0,1),(1,1)}-set(gems):
+                    cx=round(bx+(u+.5)*bw/2); cy=round(by+(v+.5)*bh/2)
+                    region=np.s_[cy-11:cy+11,cx-11:cx+11]
+                    snow.append(np.median(gray[region])<190 and hsv[region][:,:,1].mean()<74
+                                and gem[region].mean()<.04 and gem[cy+12:cy+20,cx-15:cx+15].mean()<.08)
+                if all(snow):
+                    plain=[]
+                    anchored_cards[sx]=(b,gems,gems)
             if gems:
                 cells=sorted(gems+plain,key=lambda t:(t[1],t[0]))
                 if min(u for u,v in cells)!=0 or min(v for u,v in cells)!=0:
@@ -467,8 +539,8 @@ def recognize(img,why=None,expected=None,vision=None):
         if sx in anchored_cards:
             p['anchored']=True
         # 不允许托盘中清晰可见的宝石落在识别框之外。
-        if (int(gem[747:962,sx-110:sx+110].sum())-
-                int(gem[max(747,by):min(962,by+bh),max(sx-110,bx):min(sx+110,bx+bw)].sum())>100):
+        if (int(gem[ty-107:ty+108,sx-110:sx+110].sum())-
+                int(gem[max(ty-107,by):min(ty+108,by+bh),max(sx-110,bx):min(sx+110,bx+bw)].sum())>100):
             return reject(f'手牌轮廓遗漏宝石，槽位 {sx}')
         # 有宝石证据时不允许旧预期通过纯灰度候选覆盖真实形状。
         if (expected and bd==expected[0] and len(boxes)==1 and sum(expected[1].values())==1
@@ -479,15 +551,18 @@ def recognize(img,why=None,expected=None,vision=None):
                 hits=[q for q in alternatives if q and tuple(sorted(q['cells']))==wanted]
                 if len(hits)>=2:
                     p=hits[0]
-        if not p or p['ref']<170 or abs(by+bh/2-854)>23:
+        if not p or p['ref']<170 or abs(by+bh/2-ty)>23:
             return reject(f'手牌亮度、纹理或高度异常 {b}')
         if (p['w'],p['h'])!=(p['pc'],p['pr']) or max(p['w'],p['h'])>5:
             return reject(f'轮廓与形状不一致 {b} {p["cells"]}')
         if abs(bw-43*p['w'])>12 or abs(bh-43*p['h'])>12:
             return reject(f'格子尺寸异常 {b}')
         if vision is not None:
-            vision.inspect(p,gray,hsv,gem,b,sx)
+            vision.inspect(p,gray,hsv,gem,b,sx,ty)
         if not valid_shape(p['cells'],p['w'],p['h']) or not set(p.get('gems',[]))<=set(p['cells']):
+            diagnostics['invalid_piece']=dict(box=b,cells=p['cells'],gems=p.get('gems',[]),ty=ty,
+                samples=[(u,v,tile_features(gray,hsv,gem,round(bx+(u+.5)*bw/cols),round(by+(v+.5)*bh/rows)))
+                         for v in range(rows) for u in range(cols)])
             return reject(f'手牌结构异常，存在孤立格、缺行或遗漏宝石 {b}')
         if any(abs(q['box'][0]+q['box'][2]/2-sx)<111 for q in ps):
             return reject(f'同槽位重复手牌 {sx}')
@@ -697,6 +772,9 @@ class Desktop:
             win.activate(self.hwnd)
             tab.iface_selection_item.Select()
         win.activate(self.hwnd)
+        if self.mode=='wechat' and self.u.GetForegroundWindow()!=self.hwnd:
+            from pywinauto import Desktop as UI
+            UI(backend='win32').window(handle=self.hwnd).set_focus()
         if self.mode=='web' and not self.u.IsZoomed(self.hwnd):
             self.u.ShowWindow(self.hwnd,3)
         self.box=win.client_box(self.hwnd)
@@ -729,6 +807,39 @@ class Desktop:
         self.guard()
         bgr=cv2.cvtColor(np.asarray(im),cv2.COLOR_RGB2BGR)
         return bgr if self.frame==(w,h) else cv2.resize(bgr,self.frame,interpolation=cv2.INTER_LINEAR)
+
+    def ensure_fullscreen(self):
+        self.guard()
+        if self.mode!='wechat':
+            return
+        if self.windows.fullscreen(self.hwnd,self.box):
+            print('微信已全屏，跳过切换',flush=True)
+            return
+        x,y,w,h=self.box
+        width=min(w,540)
+        def icon():
+            self.guard()
+            strip=ImageGrab.grab((x+w-width,y,x+w,y+126),all_screens=True)
+            return self.windows.fullscreen_icon(np.asarray(strip))
+        pt=icon()
+        time.sleep(.15)
+        if not pt or icon()!=pt:
+            raise SystemExit('未识别全屏按钮，请手动全屏后按 F8')
+        print('已确认微信全屏按钮，正在切换…',flush=True)
+        self.frame=(w,h)
+        self.send((w-width+pt[0],pt[1]))
+        stable_count=0
+        for _ in range(24):
+            self.box=self.win.client_box(self.hwnd)
+            self.guard()
+            stable_count=stable_count+1 if self.windows.fullscreen(self.hwnd,self.box) else 0
+            if stable_count>=4:
+                self.frame=self.windows.frame_size(self.mode,*self.box[2:])
+                trace('window',mode=self.mode,client=self.box,frame=self.frame,fullscreen=True)
+                print('微信已切换全屏',self.box,'识别尺寸',self.frame,flush=True)
+                return
+            time.sleep(.2)
+        raise SystemExit('未确认微信全屏，请手动全屏后按 F8')
 
     def send(self,src,dst=None):
         x,y,w,h=self.box
@@ -1036,6 +1147,15 @@ class Checkpoint:
             return 'applied'
         # 深蓝斜三格 + 一个虚假角：同一合法位置必须同时解释旧预测和消除后的实盘。
         piece=old[d['index']]
+        # 旧版可能把斜双格读成小 L。只认同一位置、无消除、两格均新增且余牌完全一致。
+        if (len(piece['cells'])==3 and piece['w']==piece['h']==2 and expected[1]
+                and shapes(st[1])==expected[1] and st[0]!=d['board']):
+            diag=[cell for cell in piece['cells'] if (1-cell[0],1-cell[1]) in piece['cells']]
+            hits=[(c,r) for c,r in plan.all_moves(d['board'],piece)
+                  if len(diag)==2 and plan.apply(d['board'],piece['cells'],c,r)==(expected[0],0)
+                  and plan.apply(d['board'],diag,c,r)==(st[0],0)]
+            if len(hits)==1:
+                return 'diagonal2'
         if len(piece['cells'])==4 and expected[1] and shapes(st[1])==expected[1]:
             corners={(0,0),(2,0),(0,2),(2,2)}
             for diag in ([(0,0),(1,1),(2,2)],[(2,0),(1,1),(0,2)]):
@@ -1105,9 +1225,9 @@ class Checkpoint:
             self.fault('断点与当前盘面或手牌不符')
             raise SystemExit('断点不匹配，未操作。确认已换新局才使用 --fresh')
         batch=unpack_cards(d['batch']) or None
-        if kind in ('square_to_L','large_L','diagonal3'):
+        if kind in ('square_to_L','large_L','diagonal3','diagonal2'):
             batch=None  # 不把误识别的方块计入频率
-        moved=kind in ('applied','offset','square_to_L','large_L','diagonal3')
+        moved=kind in ('applied','offset','square_to_L','large_L','diagonal3','diagonal2')
         if history:
             history.key=d['key']
             history.refresh()
@@ -1344,7 +1464,7 @@ def try_drag(desktop,st,p,dst,expected,book,limit):
         if check and matches(check,expected):
             book.remember(key,True)
             return check
-        if check and cp.classify(check) in ('square_to_L','large_L','diagonal3'):
+        if check and cp.classify(check) in ('square_to_L','large_L','diagonal3','diagonal2'):
             print('已按实际形状核对盘面与手牌变化，不重拖，跳过本批形状学习',flush=True)
             return check
         actual=actual_move(st,p,check,expected)
@@ -1391,8 +1511,16 @@ def run(args):
     desktop=None if args.image else Desktop()
     if desktop:
         desktop.cancel=cancel
-        if desktop.mode=='wechat' and getattr(args,'on_window',None):
-            args.on_window(desktop.box)
+        if desktop.mode=='wechat':
+            if args.play:
+                desktop.ensure_fullscreen()
+            if getattr(args,'on_window',None):
+                x,y,w,h=desktop.box
+                if desktop.windows.fullscreen(desktop.hwnd,desktop.box):
+                    # 日志留在全屏两侧，避开居中的竖屏游戏。
+                    margin=max(0,int((w-h*.65)/2))
+                    x,w=x+margin,w-2*margin
+                args.on_window((x,y,w,h))
     vision=None
     if cp:
         desktop.cp=cp
@@ -1492,7 +1620,7 @@ def run(args):
             else:
                 history.begin(bd)
         if expected:
-            if cp and cp.classify(st) in ('square_to_L','large_L','diagonal3'):
+            if cp and cp.classify(st) in ('square_to_L','large_L','diagonal3','diagonal2'):
                 pending=None
             if history:
                 history.verified(bd,pending if not expected[1] else None)
