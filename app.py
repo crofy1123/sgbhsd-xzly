@@ -1,4 +1,4 @@
-import ctypes, sys, threading, queue, traceback, contextlib, shutil, logging
+import ctypes, sys, threading, queue, traceback, contextlib, shutil, logging, uuid
 from logging.handlers import RotatingFileHandler
 from types import SimpleNamespace
 from pathlib import Path
@@ -68,18 +68,25 @@ class App:
         top=self.popup=tk.Toplevel(self.root);top.withdraw();top.overrideredirect(True)
         top.attributes('-topmost',True);top.attributes('-alpha',.82)
         width=min(370,max(130,(self.root.winfo_screenwidth()-int(self.root.winfo_screenheight()*.56))//2-20))
+        self.overlay_width=width
         top.geometry(f'{width}x300+8+{max(5,(self.root.winfo_screenheight()-300)//2)}')
+        tk.Label(top,text='程序已接管鼠标，请勿移动鼠标',bg='#823809',fg='white',font=('Microsoft YaHei UI',10,'bold'),wraplength=width-10,pady=6).pack(fill='x')
         top.config(bg='#0c2034');tk.Label(top,text='运行日志                            F9 停止',anchor='w',bg='#123756',fg='#aee6ff',padx=12,pady=7).pack(fill='x')
         self.text=tk.Text(top,wrap='char',bg='#0c2034',fg='#e1edf8',font=('Microsoft YaHei UI',9),bd=0,padx=10,pady=6,state='disabled');self.text.pack(fill='both',expand=True)
         top.update_idletasks();hwnd=user.GetParent(top.winfo_id());user.SetWindowLongW(hwnd,-20,user.GetWindowLongW(hwnd,-20)|0x08000020);top.deiconify()
 
     def start(self):
         if self.running or self.closing or self.busy=='download' or self.root.grab_current(): return
-        self.cancel.clear();self.running=True;self.state.set('运行中  ·  F9 停止');self.overlay()
+        self.cancel.clear();self.running=True;self.state.set('程序已接管鼠标，请勿移动鼠标');self.overlay()
+        self.emit('程序已接管鼠标，请勿移动鼠标 · F9 停止')
         self.start_btn.config(state='disabled');self.stop_btn.config(state='normal');self.update_btn.config(state='disabled')
         self.emit('开始运行 '+up.VERSION)
-        self.trace_id=__import__('uuid').uuid4().hex[:12]
-        threading.Thread(target=self.worker,daemon=True).start()
+        try:
+            self.trace_id=uuid.uuid4().hex[:12]
+            threading.Thread(target=self.worker,daemon=True).start()
+        except Exception as exc:
+            self.logger.exception('启动工作线程失败')
+            self.post('done','启动失败：'+str(exc))
 
     def worker(self):
         stream=Stream(self.emit);reason='运行结束'
@@ -94,7 +101,7 @@ class App:
                 if not self.cancel.is_set():
                     ice_auto.run(SimpleNamespace(play=True,learn=True,steps=5000,retries=100,drag_retries=4,
                         level=None,stop_at=None,image=None,partial=False,resume_key=None,stop_on_win=False,
-                        fresh=False,no_vision=False,data_dir=up.HOME,cancel=self.cancel))
+                        fresh=False,no_vision=False,data_dir=up.HOME,cancel=self.cancel,on_window=self.on_window))
         except SystemExit as e: reason=str(e)
         except Exception as e:
             reason=str(e);self.emit(traceback.format_exc())
@@ -103,6 +110,12 @@ class App:
             stream.flush();reason='已停止' if self.cancel.is_set() else reason
             if 'ice_auto' in locals():ice_auto.trace('end',reason=reason)
             self.emit(reason);self.post('done',reason)
+
+    def on_window(self,box):
+        ready=threading.Event()
+        self.post('position',box,ready)
+        if not ready.wait(3):
+            raise SystemExit('悬浮窗定位超时')
 
     def stop(self):
         if self.running:
@@ -175,7 +188,17 @@ class App:
         for _ in range(100):
             try:kind,*a=self.events.get_nowait()
             except queue.Empty:break
-            if kind=='line' and self.popup:
+            if kind=='position':
+                (x,y,w,h),ready=a
+                right=self.root.winfo_screenwidth()-self.overlay_width-8
+                if x<8+self.overlay_width and x+w>8:
+                    if right>=x+w:
+                        self.popup.geometry(f'+{right}+{max(5,(self.root.winfo_screenheight()-300)//2)}')
+                    else:
+                        self.popup.withdraw()
+                self.root.update_idletasks()
+                ready.set()
+            elif kind=='line' and self.popup:
                 t=self.text;t.config(state='normal');t.insert('end',a[0]+'\n');t.delete('1.0','end-160lines');t.see('end');t.config(state='disabled')
             elif kind=='done':
                 self.running=False;self.popup.destroy();self.popup=None;self.state.set(a[0][:23]);self.start_btn.config(state='normal');self.stop_btn.config(state='disabled')
@@ -204,7 +227,23 @@ if __name__=='__main__':
         try:
             import ice_auto,sgbhsd_bot,pywinauto
             from rapidocr_onnxruntime import RapidOCR
-            RapidOCR();up.config();app=App(root);app.overlay();app.emit('自检');root.update();root.destroy()
+            RapidOCR();up.config();app=App(root)
+            import time
+            reached=threading.Event()
+            def dry_run(args):
+                import game_window
+                args.on_window((126,22,730,1343))
+                if args.play and args.learn and game_window.physical((365,672),(365,672),(730,1344))==(182,336): reached.set()
+            ice_auto.run=dry_run  # 仅自检：禁止进入真实游戏操作
+            app.check=lambda manual: None
+            app.keys={0x77:True,0x78:True}
+            app.start()
+            deadline=time.monotonic()+15
+            while app.running and time.monotonic()<deadline:
+                root.update();time.sleep(.02)
+            if app.running or not reached.is_set() or app.state.get()!='运行结束':
+                raise RuntimeError('启动链路自检失败：'+app.state.get())
+            app.emit('启动链路自检通过');root.destroy()
         except Exception:
             (up.HOME/'selftest-error.log').write_text(traceback.format_exc(),encoding='utf8');sys.exit(1)
     else:
