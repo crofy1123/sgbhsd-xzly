@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from nacl.signing import VerifyKey
 
-VERSION='2.3.6'
+VERSION='2.3.20'
 HOME=Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent
 CONFIG=HOME/'config.json'
 
