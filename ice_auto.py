@@ -196,8 +196,29 @@ def blue_diagonal3(grid):
         return cells
 
 
-def white_column5(grid):
-    # 只认三块同色白冰和底部相邻双宝石，不凭轮廓高度补格。
+def white_rectangle6(grid, jewels):
+    # 两列三行均需有独立实体证据，不能只凭外框或断点补齐缺角。
+    if len(grid)!=6 or not all(grid) or not 2<=len(jewels)<=3:
+        return False
+    sites={(i%2,i//2) for i in range(6)}
+    if len(set(jewels))!=len(jewels) or not set(jewels)<=sites:
+        return False
+    means=[]
+    for i,(m,sd,sat,pct,edge) in enumerate(grid):
+        if (i%2,i//2) in jewels:
+            if pct<20 or sd<25 or sat<100 or edge<15:
+                return False
+        elif 224<=m<=245 and 7<=sd<=18 and sat<45 and pct<=4 and 3<=edge<=16:
+            means.append(m)
+        else:
+            return False
+    return max(means)-min(means)<=8
+
+
+def white_column5(grid,gem_rows):
+    # 宝石行由连通域给出，必须与逐格纹理一一对应。
+    if not 2<=len(gem_rows)<=3 or len(set(gem_rows))!=len(gem_rows) or not set(gem_rows)<=set(range(5)):
+        return False
     if len(grid)!=25 or not all(grid):
         return False
     means=[]
@@ -207,7 +228,7 @@ def white_column5(grid):
             if m>220 or sd>12 or pct>4 or edge>6:
                 return False
         m,sd,sat,pct,edge=grid[row*5+2]
-        if row<3:
+        if row not in gem_rows:
             if not (219<=m<=245 and 6<=sd<=40 and sat<=45 and pct<=4 and 5<=edge<=16):
                 return False
             means.append(m)
@@ -391,23 +412,26 @@ def recognize(img,why=None,expected=None,vision=None):
             continue
         # 只剩一张牌时，雪地吞掉白冰上沿会带偏 ty。以中间宝石独立校准竖三格。
         local=[b for b in boxes if abs(b[0]+b[2]/2-sx)<111]
-        # 白冰上沿可能缺失两格。先用底部双宝石找回中心，再与竖三连区分。
-        if len(local)==1 and len(anchors)==2:
+        # 上沿可能缺失。底边只用于分配行号，再用所有宝石独立反推中心。
+        if len(local)==1 and 2<=len(anchors)<=3:
             lx,ly,lw,lh=local[0]
-            (x1,y1),(x2,y2)=sorted(anchors,key=lambda t:t[1])
-            mid=round((y1+y2-129)/2)
+            base=ly+lh-108
+            ys=sorted(ay for ax,ay in anchors)
+            gem_rows=[round((ay-base)/43)+2 for ay in ys]
+            mids=[ay-43*(v-2) for ay,v in zip(ys,gem_rows)]
+            mid=round(float(np.median(mids)))
             if (36<=lw<=53 and 125<=lh<=225 and abs(lx+lw/2-sx)<=6 and
-                    max(abs(x1-sx),abs(x2-sx))<=6 and abs(y2-y1-43)<=5 and
-                    abs(ly+lh-y2-21)<=7 and abs(mid-ty)<=45 and 810<=mid<=915):
+                    all(abs(ax-sx)<=6 for ax,ay in anchors) and max(mids)-min(mids)<=5 and
+                    all(abs(c-base)<=7 for c in mids) and abs(mid-ty)<=45 and 810<=mid<=915):
                 for sample_y in dict.fromkeys((mid,ty)):
                     if abs(sample_y-mid)>11:
                         continue
                     grid=[tile_features(gray,hsv,gem,sx+dx,sample_y+dy) for dy in (-86,-43,0,43,86) for dx in (-86,-43,0,43,86)]
-                    valid=white_column5(grid)
-                    diagnostics.setdefault('white_column5',[]).append((sx,ty,mid,sample_y,valid))
+                    valid=white_column5(grid,gem_rows)
+                    diagnostics.setdefault('white_column5',[]).append((sx,ty,mid,sample_y,valid,gem_rows,grid))
                     if valid:
                         rect=(sx-21,mid-107,43,215)
-                        anchored_cards[sx]=(rect,[(0,v) for v in range(5)],[(0,3),(0,4)])
+                        anchored_cards[sx]=(rect,[(0,v) for v in range(5)],[(0,v) for v in gem_rows])
                         boxes[boxes.index(local[0])]=rect
                         if len(boxes)==1:
                             ty=mid
@@ -644,7 +668,29 @@ def recognize(img,why=None,expected=None,vision=None):
                     diagnostics.setdefault('blue_z',[]).append((sx,ax,ay,local[0]))
                     continue
         for cols,rows in ((3,2),(2,3)):
-            rect=(round(sx-21.5*cols),round(ty-21.5*rows),43*cols,43*rows)
+            mid=ty
+            if rows==3 and len(local)==1 and 2<=len(anchors)<=3:
+                lx,ly,lw,lh=local[0]
+                # 上沿缺失会抬高轮廓中心的 y 值；用底边确定行号，再用宝石校准。
+                base=ly+lh-65
+                offsets=[round((ay-base)/43) for ax,ay in anchors]
+                mids=[ay-43*k for (_,ay),k in zip(anchors,offsets)]
+                if (abs(lw-86)<=7 and 96<=lh<=135 and abs(lx+lw/2-sx)<=6 and
+                        all(abs(abs(ax-sx)-21.5)<=6 for ax,ay in anchors) and
+                        all(abs(k)<=1 for k in offsets) and max(mids)-min(mids)<=5 and
+                        all(abs(y0-base)<=7 and abs(y0-ty)<=22 for y0 in mids)):
+                    mid=round(float(np.median(mids)))
+                    grid=[tile_features(gray,hsv,gem,sx+dx,mid+dy) for dy in (-43,0,43) for dx in (-21,22)]
+                    diagnostics.setdefault('vertical_grid',[]).append((sx,ty,mid,anchors,grid))
+                    jewels=sorted([(int(ax>sx),k+1) for (ax,_),k in zip(anchors,offsets)],key=lambda t:(t[1],t[0]))
+                    if white_rectangle6(grid,jewels):
+                        rect=(sx-43,mid-64,86,129)
+                        cells=[(u,v) for v in range(3) for u in range(2)]
+                        anchored_cards[sx]=(rect,cells,jewels)
+                        boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
+                        diagnostics.setdefault('white_rectangle6',[]).append((sx,mid,jewels))
+                        break
+            rect=(round(sx-21.5*cols),round(mid-21.5*rows),43*cols,43*rows)
             cells=[]; jewels=[]; valid=True
             for v in range(-1,rows+1):
                 for u in range(-1,cols+1):
@@ -716,6 +762,29 @@ def recognize(img,why=None,expected=None,vision=None):
                 anchored_cards[sx]=(rect,[(0,v) for v in range(5)],[])
                 boxes[idx]=rect
                 column_centers.append(mid)
+    # 两张牌时，残缺竖条会拉偏中位数。只在完整邻牌和底边同时支持时重定位。
+    if not column_centers and len(boxes)==2:
+        for idx,(lx,ly,lw,lh) in enumerate(boxes):
+            sx=min((121,362,603),key=lambda x:abs(x-lx-lw/2))
+            px,py,pw,ph=boxes[1-idx]
+            mid=round(py+ph/2)
+            if not (sx not in anchored_cards and gem_regions[sx]<100 and
+                    36<=lw<=53 and abs(lx+lw/2-sx)<=6 and 100<=lh<165 and
+                    abs(px+pw/2-sx)>111 and abs(ph-round(ph/43)*43)<=4 and
+                    abs(ly+lh-mid-86)<=5 and 810<=mid<=920 and mid+120<=len(gray)):
+                continue
+            col=[tile_features(gray,hsv,gem,sx,mid+dy) for dy in (-64,-21,22,65)]
+            sides=[tile_features(gray,hsv,gem,sx+dx,mid+dy) for dx in (-43,43) for dy in (-64,-21,22,65)]
+            ends=[tile_features(gray,hsv,gem,sx,mid+dy) for dy in (-107,108)]
+            diagnostics.setdefault('white_column4',[]).append((sx,ty,mid,col,sides,ends))
+            if (all(224<=m<=245 and 6<=sd<=22 and sat<45 and pct<=4 and 3<=edge<=16 for m,sd,sat,pct,edge in col)
+                    and np.ptp([f[0] for f in col])<=8
+                    and all(f[0]<221 and f[1]<=16 and f[3]<=4 and f[4]<=7 for f in sides+ends)):
+                rect=(sx-21,mid-86,43,172)
+                anchored_cards[sx]=(rect,[(0,v) for v in range(4)],[])
+                boxes[idx]=rect
+                ty=mid
+                break
     if column_centers:
         ty=round(float(np.median(column_centers)))
         # 仅在已有五连提供中心时复核漏检单格，要求八邻域均为背景。
