@@ -3,12 +3,15 @@ import hashlib, os, struct, zipfile
 from pathlib import Path
 
 # 文件名 -> (单条记录字节数, 固定容量上限)
+LIVE_LIMIT=2048
+GRIP_LIMIT=2048
+VISION_LIMIT=8192
 FORMATS={
-    'ice_live.bin':(29,512),
-    'ice_levels.bin':(29,512),
-    'ice_grips.bin':(7,512),
-    'ice_vision.bin':(22,2048),
-    'ice_vision_levels.bin':(22,2048),
+    'ice_live.bin':(29,LIVE_LIMIT),
+    'ice_levels.bin':(29,LIVE_LIMIT),
+    'ice_grips.bin':(7,GRIP_LIMIT),
+    'ice_vision.bin':(22,VISION_LIMIT),
+    'ice_vision_levels.bin':(22,VISION_LIMIT),
 }
 
 
