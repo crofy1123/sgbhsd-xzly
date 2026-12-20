@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 from PIL import ImageGrab
 import advice as plan
+from baseline import LIVE_LIMIT, GRIP_LIMIT, VISION_LIMIT
 
 
 def shapes(ps):
@@ -55,7 +56,7 @@ class VisualMemory:
         self.cache=None
         if path.exists():
             data=path.read_bytes()
-            if len(data)>2048*self.fmt.size or len(data)%self.fmt.size:
+            if len(data)>VISION_LIMIT*self.fmt.size or len(data)%self.fmt.size:
                 raise SystemExit('视觉样本文件异常，未覆盖')
             self.rows=list(self.fmt.iter_unpack(data))
             if any(r[2]>1 or r[6]>100 for r in self.rows):
@@ -126,7 +127,7 @@ class VisualMemory:
         event=secrets.randbits(64)
         samples=[(self.key,event,int(cell in truth),*f) for cell,f in p['samples'].items()
                  if all(0<=v<=255 for v in f) and not (cell not in truth and f[3]>5)]
-        rows=(self.rows+samples)[-2048:]
+        rows=(self.rows+samples)[-VISION_LIMIT:]
         try:
             atomic(self.path,b''.join(self.fmt.pack(*row) for row in rows))
         except OSError as exc:
@@ -363,18 +364,39 @@ def grid_shape(grid,w,h):
 
 
 def recover_grid(box,sx,ty,sample,audit):
-    # 每轴至少保留一条原始边；可由上沿或下沿反推中心，不按面积选最大形状。
+    # 轮廓可能基本完整但固定 5x5 采样与偶数列错位，不能只恢复残缺框。
     x,y,bw,bh=box
+    # 白色斜三格缺一个端点时，残框是偏心的 2×2；按保留的边反推中心。
+    dx=x+bw/2-sx
+    hits={}
+    if 81<=bw<=91 and 81<=bh<=91 and 17<=abs(dx)<=26:
+        for top in (y,y+bh-129):
+            if abs(top+64-ty)>24:continue
+            end_x=0 if dx<0 else 2
+            end_y=0 if top==y else 2
+            diagonal=sorted([(end_x,end_y),(1,1),(2-end_x,2-end_y)],key=lambda p:p[1])
+            rect=(sx-64,top,129,129)
+            probes=[[sample(sx+43*(u-1)+d,top+21+43*v-d) for v in range(3) for u in range(3)] for d in (0,3)]
+            audit.append((rect,probes))
+            if all(all(tile_kind(f)==('W' if (i%3,i//3) in diagonal else '.') for i,f in enumerate(grid)) for grid in probes):
+                hits[tuple(diagonal)]=(rect,diagonal,[])
+        if len(hits)>1:raise ValueError('斜三格端点冲突')
+        if hits:return next(iter(hits.values()))
     hits={}
     for w in range(1,6):
         left=sx-43*w//2
         if not (-5<=43*w-bw<=36 and min(abs(x-left),abs(x+bw-left-43*w))<=5):
             continue
         for h in range(1,6):
-            if not -5<=43*h-bh<=36 or max(43*w-bw,43*h-bh)<=12:
+            if not -5<=43*h-bh<=36:
                 continue
             for top in dict.fromkeys((ty-43*h//2,y,y+bh-43*h)):
-                if abs(top+43*h//2-ty)>19 or min(abs(top-y),abs(top+43*h-y-bh))>5:
+                center=top+43*h//2
+                if abs(center-ty)>19:
+                    continue
+                edge=min(abs(top-y),abs(top+43*h-y-bh))
+                # 雪地可能让原框上下沿偏移，托盘中线反推的中心也必须允许采样。
+                if edge>5 and abs(center-ty)>3:
                     continue
                 rect=(left,top,43*w,43*h)
                 probes=[]
@@ -389,17 +411,56 @@ def recover_grid(box,sx,ty,sample,audit):
                 # 外圈仍在槽位内的格心必须是背景，防止截短长条或漏掉侧翼。
                 ring=[(left+21+43*u,top+21+43*v) for u in range(-1,w+1) for v in range(-1,h+1)
                       if u in (-1,w) or v in (-1,h)]
-                outer=[sample(a,b) for a,b in ring if abs(a-sx)<=90 and abs(b-(top+43*h//2))<=90]
-                if any(tile_kind(f)!='.' for f in outer):
+                ring=[(a,b) for a,b in ring if abs(a-sx)<=90 and abs(b-center)<=90]
+                outer=[sample(a,b) for a,b in ring]
+                # 双宝石横 L：上沿和宽度完整，底边可能被雪地吞掉。仅容忍
+                # 对角外圈的低边缘背景，不跳过任何正邻格、宝石或实际冰纹。
+                if ((w,h)==(3,2) and abs(bw-129)<=4 and 56<=bh<=79 and abs(top-y)<=3
+                        and len(shape[1])==2 and any(set(shape[0])=={(0,0),(1,0),(2,0),(u,1)} for u in (0,2))
+                        and all(sum(tile_kind(f)=='B' for f in g)==2 for g in probes)):
+                    outer=[f for (a,b),f in zip(ring,outer) if not (abs(a-sx)>80 and abs(b-center)>60
+                           and f and f[0]<218 and f[1]<=30 and f[3]<=4 and f[4]<=6)]
+                # 完整白色六格：两次采样都要同色、无缺角，才容许外圈低边缘雪纹。
+                solid=(w*h==6 and abs(bw-43*w)<=3 and abs(bh-43*h)<=3 and
+                       abs(top-y)<=2 and abs(left-x)<=3 and
+                       all(all(tile_kind(f)=='W' for f in g) and
+                           max(f[0] for f in g)-min(f[0] for f in g)<=5 for g in probes))
+                # 残缺白色侧 T 的上沿可能融入雪地。只信底边对齐、四格同纹且
+                # 两处缺角均为背景的双采样；侧翼仍严格检查，防止截短真实五格。
+                side_t=((w,h)==(2,3) and abs(bw-86)<=4 and 105<=bh<=124 and
+                        top==y+bh-129 and not shape[1] and any(
+                            set(shape[0])=={(u,0),(0,1),(1,1),(u,2)} for u in (0,1)) and
+                        all(all(tile_kind(g[v*2+u])=='W' for u,v in shape[0]) and
+                            max(g[v*2+u][0] for u,v in shape[0])-min(g[v*2+u][0] for u,v in shape[0])<=5
+                            for g in probes))
+                # 单宝石竖折形：两处对角缺口、中央宝石和三格白冰须双采样一致。
+                zigzag=((w,h)==(2,3) and abs(bw-86)<=4 and 105<=bh<=124 and top==y+bh-129
+                        and len(shape[1])==1 and shape[1][0][1]==1
+                        and any(set(shape[0])=={(u,0),(0,1),(1,1),(1-u,2)} for u in (0,1))
+                        and all(sum(tile_kind(f)=='W' for f in g)==3 and
+                                max(f[0] for f in g if tile_kind(f)=='W')-
+                                min(f[0] for f in g if tile_kind(f)=='W')<=5 for g in probes))
+                if side_t or zigzag:
+                    outer=[f for (a,b),f in zip(ring,outer) if not (abs(b-center)>70 and f and
+                           f[0]<=222 and f[1]<=18 and f[3]<=4 and f[4]<=5)]
+                if any(tile_kind(f)!='.' and not (solid and f and f[0]<214 and f[1]<=18
+                        and f[3]<=4 and f[4]<=6) for f in outer):
                     continue
                 key=tuple(map(tuple,shape))
-                if key in hits and abs(hits[key][0][1]-top)>6:
-                    raise ValueError('通用格点抓取中心冲突')
-                hits.setdefault(key,(rect,*shape))
+                score=(abs(center-ty),edge,abs(left+43*w//2-sx))
+                if key not in hits or score<hits[key][0]:
+                    hits[key]=(score,(rect,*shape))
     if len(hits)==1:
-        return next(iter(hits.values()))
+        return next(iter(hits.values()))[1]
     if hits:
         raise ValueError('通用格点存在多个冲突形状')
+
+
+def filter_tray_controls(boxes):
+    anchors=[y+h/2 for x,y,w,h in boxes if 240<x+w/2<715 and 810<=y+h/2<=970]
+    if not anchors:return boxes
+    return [b for b in boxes if not (0<=b[0]<=3 and 945<=b[1]<=995 and
+            100<=b[2]<=135 and 30<=b[3]<=90 and b[1]-max(anchors)>=70)]
 
 
 def recognize(img,why=None,expected=None,vision=None):
@@ -438,7 +499,14 @@ def recognize(img,why=None,expected=None,vision=None):
     if any(map(all,bd)) or any(map(all,zip(*bd))):
         return reject('满行或满列尚未消除')
     # 槽位中心ty，五格覆盖约747..962。避免把棋盘外沿和下方按钮算进来。
-    boxes = plan.find_blocks(gray,(0,0,723,725),tray_offsets=(14,244))
+    def tray_scan(upper):
+        found=plan.find_blocks(gray,(0,0,723,725),tray_offsets=(14,upper))
+        # 扩扫时左下按钮会逐轮拉低托盘中心。只排除贴左边且远低于其他槽的短框。
+        kept=filter_tray_controls(found)
+        if trace_sink and kept!=found:
+            diagnostics.setdefault('tray_controls',[]).append((upper,found,kept))
+        return kept
+    boxes=tray_scan(244)
     def tray_center(items):
         return round(float(np.median([by+bh/2 for _,by,_,bh in items]))) if items else 854
     ty = tray_center(boxes)
@@ -449,7 +517,7 @@ def recognize(img,why=None,expected=None,vision=None):
         upper=max(244,ty-610)
         if upper<=244:
             break
-        more=plan.find_blocks(gray,(0,0,723,725),tray_offsets=(14,upper))
+        more=tray_scan(upper)
         if not more:
             break
         new=tray_center(more)
@@ -923,6 +991,23 @@ def recognize(img,why=None,expected=None,vision=None):
         if center in anchored_cards or gem[ty-107:ty+108,center-110:center+110].sum()>=100:
             continue
         local=[b for b in boxes if abs(b[0]+b[2]/2-center)<111]
+        if len(local)==1 and local[0][2]>=30 and local[0][3]>=30:
+            b=local[0]
+            # 偶数列表格中心不与固定 5x5 采样对齐。先按原轮廓和实际格心复核，
+            # 防止完整矩形被后续白色分支裁成单行或双格。
+            audit=diagnostics.setdefault('grid_probes',{}).setdefault(center,[])
+            try:
+                hit=recover_grid(b,center,ty,lambda a,c:tile_features(gray,hsv,gem,a,c),audit)
+            except ValueError as exc:
+                return reject(f'{exc}，槽位 {center}')
+            if hit:
+                rect,cells,jewels=hit
+                if expected and bd==expected[0] and expected[1] and tuple(sorted(cells)) not in expected[1]:
+                    return reject(f'通用格点与剩余手牌冲突，槽位 {center}')
+                diagnostics.setdefault('grid_recovered',{})[center]=(b,rect,cells,jewels)
+                anchored_cards[center]=hit
+                boxes=[q for q in boxes if abs(q[0]+q[2]/2-center)>=111]+[rect]
+                continue
         if len(local)<=1:
             # 白冰上沿容易被裁掉，分别按底边和托盘中线复核，优先选纹理稳定的中心。
             candidates_y=[ty]
@@ -1074,8 +1159,21 @@ def recognize(img,why=None,expected=None,vision=None):
                 diagnostics['elbow_recovered']=(b,rect,cells)
                 b=rect; bx,by,bw,bh=b; ty=by+64
                 anchored_cards[sx]=(rect,cells,[])
+        if sx not in anchored_cards and (bw%43 in range(7,31) or bh%43 in range(7,31)):
+            audit=diagnostics.setdefault('grid_probes',{}).setdefault(sx,[])
+            try:
+                hit=recover_grid(b,sx,ty,lambda a,c:tile_features(gray,hsv,gem,a,c),audit)
+            except ValueError as exc:
+                return reject(f'{exc}，槽位 {sx}')
+            if hit:
+                rect,cells,jewels=hit
+                if expected and bd==expected[0] and expected[1] and tuple(sorted(cells)) not in expected[1]:
+                    return reject(f'通用格点与剩余手牌冲突，槽位 {sx}')
+                diagnostics.setdefault('grid_recovered',{})[sx]=(b,rect,cells,jewels)
+                anchored_cards[sx]=hit
+                b=rect; bx,by,bw,bh=b
         # 缩放后弱边缘可能整行丢失。以槽位为中心，独立检查深蓝实体格。
-        if abs(by+bh/2-ty)>10 or abs(bh-43*round(bh/43))>12:
+        if sx not in anchored_cards and (abs(by+bh/2-ty)>10 or abs(bh-43*round(bh/43))>12):
             sizes=[]
             for cols in range(1,6):
                 for rows in range(1,6):
@@ -1089,7 +1187,7 @@ def recognize(img,why=None,expected=None,vision=None):
                 b=max(sizes)[1]
                 bx,by,bw,bh=b
         # 宝石斜双格可能仅检测到一端。两对角必须分别为宝石与冰纹，另两格平滑。
-        if 38<=bw<84 and 38<=bh<84:
+        if sx not in anchored_cards and 38<=bw<84 and 38<=bh<84:
             flags=[]
             for yy in (ty-21,ty+22):
                 for xx in (sx-21,sx+22):
@@ -1109,7 +1207,7 @@ def recognize(img,why=None,expected=None,vision=None):
         # 单边残缺接近半格时，要求另一边对齐，且两档纹理都支持完整外框。
         aligned=(round(sx-tw/2),round(ty-th/2),tw,th)
         gap=max(tw-bw,th-bh)
-        if (abs(bx+bw/2-sx)<=12 and abs(by+bh/2-ty)<=12
+        if (sx not in anchored_cards and abs(bx+bw/2-sx)<=12 and abs(by+bh/2-ty)<=12
                 and -4<=tw-bw<=21 and -4<=th-bh<=21 and gap>6):
             ax,ay,_,_=aligned
             anchored=(min(abs(bx-ax),abs(bx+bw-ax-tw))<=5 and
@@ -1122,7 +1220,7 @@ def recognize(img,why=None,expected=None,vision=None):
             b=aligned
             bx,by,bw,bh=b
         # 已逐格验证的残缺大 L 不再交给原灰度轮廓二次裁剪。
-        p=None if sx in anchored_cards and not anchored_cards[sx][2] else plan.read_block(gray,b,sd_min=4.6)
+        p=None if sx in anchored_cards else plan.read_block(gray,b,sd_min=4.6)
         if p and p['ref']>224:
             p=plan.read_block(gray,b,ratio=.95,sd_min=3.7)
         elif p and 196<=p['ref']<=206:
@@ -1178,7 +1276,7 @@ def recognize(img,why=None,expected=None,vision=None):
             return reject(f'手牌轮廓遗漏宝石，槽位 {sx}')
         # 有宝石证据时不允许旧预期通过纯灰度候选覆盖真实形状。
         if (expected and bd==expected[0] and len(boxes)==1 and sum(expected[1].values())==1
-                and not (p and p.get('gems'))):
+                and sx not in anchored_cards and not (p and p.get('gems'))):
             wanted=next(iter(expected[1]))
             if not p or tuple(sorted(p['cells']))!=wanted:
                 alternatives=[plan.read_block(gray,b,sd_min=t) for t in (3.8,4.1,5.0,5.4)]
@@ -1256,6 +1354,7 @@ def bits(board):
 
 class LiveMemory:
     """每条为关卡、已核验盘面、后续结果和可选手牌。全关共享固定容量。"""
+    limit=LIVE_LIMIT
     def __init__(self,path,level=None):
         import struct
         self.path=path
@@ -1263,7 +1362,7 @@ class LiveMemory:
         self.fmt=struct.Struct('<QQBIII')
         self.records=[]
         if path.exists():
-            if path.stat().st_size>512*self.fmt.size or path.stat().st_size%self.fmt.size:
+            if path.stat().st_size>self.limit*self.fmt.size or path.stat().st_size%self.fmt.size:
                 raise SystemExit('实盘经验文件异常，未覆盖')
             self.records=list(self.fmt.iter_unpack(path.read_bytes()))
         self.key=None
@@ -1287,7 +1386,7 @@ class LiveMemory:
         self.safe=Counter(r[1] for r in rows if r[2]==1)
 
     def store(self,state,outcome,hand=(0,0,0)):
-        rows=(self.records+[(self.key,state,outcome,*hand)])[-512:]
+        rows=(self.records+[(self.key,state,outcome,*hand)])[-self.limit:]
         tmp=self.path.with_suffix('.bin.tmp')
         tmp.write_bytes(b''.join(self.fmt.pack(*r) for r in rows))
         tmp.replace(self.path)
@@ -1779,8 +1878,40 @@ class Checkpoint:
         expected=d['predicted'],shapes(unpack_cards(d['left']))
         if matches(st,expected):
             return 'applied'
-        # 深蓝斜三格 + 一个虚假角：同一合法位置必须同时解释旧预测和消除后的实盘。
         piece=old[d['index']]
+        # 旧版将完整六格裁成中央双格。仅接受预测完全命中、同槽余牌有独立锚点的情况。
+        if (d['phase']=='sent' and d['attempt']==1 and len(old)==3 and len(st[1])==len(d['left'])==2
+                and st[0]==expected[0] and st[0]!=d['board']):
+            remaining=[(i,p) for i,p in enumerate(old) if i!=d['index']]
+            changed=[(i,p,q) for (i,p),q in zip(remaining,st[1]) if set(p['cells'])!=set(q['cells'])]
+            if len(changed)==1 and all(q.get('box') and abs(q['box'][0]+q['box'][2]/2-(121+241*i))<=6
+                                       for (i,_),q in zip(remaining,st[1])):
+                _,p,q=changed[0]
+                if q.get('anchored') and not q.get('gems'):
+                    for w,h in ((3,2),(2,3)):
+                        if (set(p['cells'])=={(0,0),(h-2,w-2)} and
+                                set(q['cells'])=={(x,y) for x in range(w) for y in range(h)}):
+                            return 'misread_applied'
+        # 旧版把较大的牌读小后实际仍落下了整张牌，且余牌中也有误读。
+        # 只接受原盘无消线、旧预测新增被实际新增完全包含、实际新增为合法形状，
+        # 且余牌至少有一块仍与旧记录一致的已落子断点；不推断新发手牌。
+        if d['phase']=='sent' and d['attempt']==1 and expected[1] and len(st[1])==len(d['left']):
+            before=bits(d['board']); pred=bits(expected[0]); actual=bits(st[0])
+            absent=pred ^ before; present=actual ^ before
+            if (before & pred==before and before & actual==before and actual!=pred
+                    and absent and absent & ~present==0
+                    and absent.bit_count()==len(piece['cells'])):
+                pts=[(i%8,i//8) for i in range(64) if present>>i&1]
+                c=min(x for x,_ in pts); r=min(y for _,y in pts)
+                shape=sorted(((x-c,y-r) for x,y in pts),key=lambda t:(t[1],t[0]))
+                w=max(x for x,_ in shape)+1; h=max(y for _,y in shape)+1
+                actual_shapes=shapes(st[1]); left_shapes=expected[1]
+                common=sum((actual_shapes & left_shapes).values())
+                if (valid_shape(shape,w,h) and len(shape)>len(piece['cells']) and
+                        shape!=piece['cells'] and actual_shapes!=left_shapes and
+                        common>=max(1,len(d['left'])-1)):
+                    return 'misread_applied'
+        # 深蓝斜三格 + 一个虚假角：同一合法位置必须同时解释旧预测和消除后的实盘。
         # 旧版漏读斜双格的一端：仅当原预测命中一个新增格、另一格与其对角相邻，
         # 原盘无损、余牌相符且复算无消除时，才确认已经落子。
         if (d['phase']=='sent' and piece['cells']==[(0,0)] and expected[1]
@@ -1873,9 +2004,9 @@ class Checkpoint:
             self.fault('断点与当前盘面或手牌不符')
             raise SystemExit('断点不匹配，未操作。确认已换新局才使用 --fresh')
         batch=unpack_cards(d['batch']) or None
-        if kind in ('square_to_L','large_L','diagonal3','diagonal2'):
+        if kind in ('square_to_L','large_L','diagonal3','diagonal2','misread_applied'):
             batch=None  # 不把误识别的方块计入频率
-        moved=kind in ('applied','offset','square_to_L','large_L','diagonal3','diagonal2')
+        moved=kind in ('applied','offset','square_to_L','large_L','diagonal3','diagonal2','misread_applied')
         if history:
             history.key=d['key']
             history.refresh()
@@ -1959,7 +2090,8 @@ def stable(desktop,expected=None):
 
 
 class GripBook:
-    # 形状位图、抓取格、微调编号、成功标志。最多 512 条，不存绝对屏幕坐标。
+    # 形状位图、抓取格、微调编号、成功标志，不存绝对屏幕坐标。
+    limit=GRIP_LIMIT
     shifts=((0,0),(.10,-.04),(-.10,.04),(0,-.12),(0,.12))
 
     def __init__(self,path):
@@ -1968,7 +2100,7 @@ class GripBook:
         self.fmt=struct.Struct('<IBBB')
         self.rows=[]
         if path.exists():
-            if path.stat().st_size>512*self.fmt.size or path.stat().st_size%self.fmt.size:
+            if path.stat().st_size>self.limit*self.fmt.size or path.stat().st_size%self.fmt.size:
                 raise SystemExit('抓取记录长度异常，未覆盖')
             self.rows=list(self.fmt.iter_unpack(path.read_bytes()))
             for mask,cell,j,ok in self.rows:
@@ -1976,7 +2108,7 @@ class GripBook:
                     raise SystemExit('抓取记录异常，未覆盖')
 
     def remember(self,key,success):
-        rows=(self.rows+[(*key,int(success))])[-512:]
+        rows=(self.rows+[(*key,int(success))])[-self.limit:]
         tmp=self.path.with_suffix('.bin.tmp')
         tmp.write_bytes(b''.join(self.fmt.pack(*row) for row in rows))
         tmp.replace(self.path)
@@ -2039,7 +2171,40 @@ def actual_move(before,p,observed,expected):
     return hits[0] if len(hits)==1 else None
 
 
-def confirmed_read(desktop,cp):
+def resume_read(desktop,cp,args):
+    conflicts=[]
+    st=confirmed_read(desktop,cp,conflicts)
+    if st or len(conflicts)!=3 or not all(same_view(conflicts[0],s) for s in conflicts):
+        return st,True
+    current=conflicts[0]
+    confirm=getattr(args,'confirm_board',None)
+    if len(current[1])!=3 or current[0]==cp.data['board'] or not confirm:
+        raise SystemExit('旧断点与稳定盘面不符，已保留断点并停止')
+    saved=cp.path.read_bytes()
+    if json.loads(saved)!=cp.data or not confirm():
+        raise SystemExit('未切换盘面，已保留旧断点')
+    deadline=time.monotonic()+15
+    while desktop.u.GetForegroundWindow()!=desktop.hwnd:
+        if args.cancel.is_set() or time.monotonic()>=deadline:
+            raise SystemExit('已取消或未切回游戏，保留旧断点')
+        time.sleep(.1)
+    desktop.guard()
+    if getattr(desktop,'vision',None):desktop.vision.select(None)
+    check=stable(desktop)
+    if not same_view(current,check) or getattr(desktop,'reward_pending',False) or cp.path.read_bytes()!=saved:
+        raise SystemExit('确认后盘面或断点已变化，已停止')
+    desktop.guard()
+    backup=cp.path.with_name('checkpoint-'+str(time.time_ns())+'.bak')
+    with backup.open('xb') as out:out.write(saved)
+    if backup.read_bytes()!=saved:raise SystemExit('旧断点备份校验失败')
+    trace('checkpoint_rebase',backup=str(backup),actual=snapshot(check))
+    print('旧断点已备份：',backup,flush=True)
+    cp.data={}
+    args.resume_key=None
+    return check,False
+
+
+def confirmed_read(desktop,cp,conflicts=None):
     # 两组独立双帧；排除刷新动画和单次误识别。最多三轮，不发送鼠标事件。
     for _ in range(3):
         time.sleep(.45)
@@ -2051,7 +2216,9 @@ def confirmed_read(desktop,cp):
             b=stable(desktop)
             if same_view(a,b):
                 return b
-    cp.fault('多轮复核未能确认棋盘及手牌')
+        elif a and conflicts is not None:
+            conflicts.append(a)
+    cp.fault('稳定盘面与旧断点不匹配' if conflicts and len(conflicts)==3 and all(same_view(conflicts[0],s) for s in conflicts) else '多轮复核未能确认棋盘及手牌')
     return None
 
 
@@ -2112,7 +2279,7 @@ def try_drag(desktop,st,p,dst,expected,book,limit):
         if check and matches(check,expected):
             book.remember(key,True)
             return check
-        if check and cp.classify(check) in ('square_to_L','large_L','diagonal3','diagonal2'):
+        if check and cp.classify(check) in ('square_to_L','large_L','diagonal3','diagonal2','misread_applied'):
             print('已按实际形状核对盘面与手牌变化，不重拖，跳过本批形状学习',flush=True)
             return check
         actual=actual_move(st,p,check,expected)
@@ -2195,7 +2362,7 @@ def run(args):
             if resuming:
                 if cp.data['phase']!='ready':
                     time.sleep(1.5)
-                st=confirmed_read(desktop,cp)
+                st,resuming=resume_read(desktop,cp,args)
             else:
                 st=verified if verified is not None else stable(desktop,expected)
                 if not st and cp and not expected:
@@ -2268,7 +2435,7 @@ def run(args):
             else:
                 history.begin(bd)
         if expected:
-            if cp and cp.classify(st) in ('square_to_L','large_L','diagonal3','diagonal2'):
+            if cp and cp.classify(st) in ('square_to_L','large_L','diagonal3','diagonal2','misread_applied'):
                 pending=None
             if history:
                 history.verified(bd,pending if not expected[1] else None)
