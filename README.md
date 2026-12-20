@@ -1,6 +1,6 @@
 # IceDesk · 雪筑连营桌面助手
 
-Windows 前台桌面工具，用于识别《三国冰河时代》「雪筑连营」的 8×8 棋盘和手牌，规划放置顺序并校验实际落点。支持浏览器网页版和 Windows 微信小程序窗口。识别、规划与学习都在本机运行。程序通过屏幕画面与鼠标操作游戏，不读取游戏内存。当前版本 2.3.27。支持不同纵横比的微信窗口，手牌托盘位置会随窗口高度自适应；检测为微信小程序时，按 F8 会自动识别并点击窗口右上角全屏按钮，若已全屏则跳过切换，避免不同窗口尺寸带来的适配问题。启动时提示「请将游戏保持在雪筑连营界面」。手动停止后返回开始页，按 F8 可在双帧确认开始按钮和剩余挑战次数后重新开局；仍在棋盘页时优先恢复原局。
+Windows 前台桌面工具，用于识别《三国冰河时代》「雪筑连营」的 8×8 棋盘和手牌，规划放置顺序并校验实际落点。支持浏览器网页版和 Windows 微信小程序窗口。识别、规划与学习都在本机运行。程序通过屏幕画面与鼠标操作游戏，不读取游戏内存。当前版本 2.4.9。支持不同纵横比的微信窗口，手牌托盘位置会随窗口高度自适应；检测为微信小程序时，按 F8 会自动识别并点击窗口右上角全屏按钮，若已全屏则跳过切换，避免不同窗口尺寸带来的适配问题。启动时提示「请将游戏保持在雪筑连营界面」。手动停止后返回开始页，按 F8 可在双帧确认开始按钮和剩余挑战次数后重新开局；仍在棋盘页时优先恢复原局。
 
 [下载最新发布版](https://github.com/crofy1123/sgbhsd-xzly/releases/latest) · [反馈问题](https://github.com/crofy1123/sgbhsd-xzly/issues) · [日志回放](#日志回放) · [构建与发布](#构建与发布)
 
@@ -63,9 +63,9 @@ py -3.10 replay.py "D:\IceDesk\logs\run.log" --step 39
 | `config.json` | 首次启动生成的更新配置，已有配置不会被覆盖 |
 | `logs/run.log`、`.1` 至 `.4` | 自动轮转，每份约 2 MiB，共约 10 MiB；手动导出的日志独立保留，不自动清理 |
 | `ice_checkpoint.json` | 当前对局断点 |
-| `ice_live.bin` / `ice_levels.bin` | 由初始棋盘或手动关卡编号分组的策略经验 |
-| `ice_vision.bin` / `ice_vision_levels.bin` | 视觉样本，每个文件最多 2048 条；按分组取样 |
-| `ice_grips.bin` | 抓取和终点微调记录 |
+| `ice_live.bin` / `ice_levels.bin` | 按初始棋盘或关卡编号分组，每个文件最多 2048 条 |
+| `ice_vision.bin` / `ice_vision_levels.bin` | 视觉样本，每个文件最多 8192 条；按分组取样 |
+| `ice_grips.bin` | 抓取和终点微调记录，最多 2048 条 |
 | `ice_diagnostics/` | 最近的异常报告、最多三帧游戏区域及拖动前手牌图，固定文件名覆盖 |
 
 ## 构建与发布
@@ -88,8 +88,8 @@ py -3.10 -m venv .venv
 
 1. **已有签名密钥时不要重新生成。** 只有首次建立自己的发布渠道时才运行 `python release.py init`。私钥默认保存在用户主目录 `IceDesk-release.key`，离线备份，绝不能提交。可通过环境变量 `ICE_SIGN_FILE` 指向安全位置。
 2. `config.json` 的 `repository` 使用 `crofy1123/sgbhsd-xzly` 或完整 GitHub URL，`public_key` 是对应的 Ed25519 公钥。分支项目请改成自己的仓库和公钥。修改 `updates.py` 的 `VERSION`（如 `2.1.1`）后重新构建。
-3. 在同一 Python 环境执行 `python release.py`，生成 `dist/latest.json`。如修改 EXE，必须重新签署清单。
-4. 创建与版本一致的 GitHub Release（如 `v2.1.1`），将同次构建的 **`IceDesk.exe` 和 `latest.json`** 作为两个独立附件上传，设为最新正式版。仅提交源码不会触发客户端更新。
+3. 在同一 Python 环境执行 `python release.py`，生成 `dist/latest.json` 和 `dist/profile.zip`。如修改 EXE 或经验基线，必须重新签署清单。
+4. 创建与版本一致的 GitHub Release（如 `v2.4.9`），将同次构建的 **`IceDesk.exe`、`latest.json` 和 `profile.zip`** 作为三个独立附件上传，设为最新正式版。仅提交源码不会触发客户端更新。
 
 客户端优先请求 GitHub Releases，失败时依次尝试 `mirrors` 中的 HTTPS 代理模板（`{url}` 表示原地址）。镜像是第三方服务，可将数组设为空禁用。所有来源都必须通过清单签名、长度及 SHA-256 校验。未发布清单时检查可能失败，不影响本地运行。该签名用于应用内更新，不是 Windows Authenticode 证书。
 
