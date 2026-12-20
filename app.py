@@ -103,7 +103,7 @@ class App:
                 if not self.cancel.is_set():
                     ice_auto.run(SimpleNamespace(play=True,learn=True,steps=5000,retries=100,drag_retries=4,
                         level=None,stop_at=None,image=None,partial=False,resume_key=None,stop_on_win=False,
-                        fresh=False,no_vision=False,data_dir=up.HOME,cancel=self.cancel,on_window=self.on_window))
+                        fresh=False,confirm_board=self.confirm_board,no_vision=False,data_dir=up.HOME,cancel=self.cancel,on_window=self.on_window))
         except SystemExit as e: reason=str(e)
         except Exception as e:
             reason=str(e);self.emit(traceback.format_exc())
@@ -112,6 +112,14 @@ class App:
             stream.flush();reason='已停止' if self.cancel.is_set() else reason
             if 'ice_auto' in locals():ice_auto.trace('end',reason=reason)
             self.emit(reason);self.post('done',reason)
+
+    def confirm_board(self):
+        answer=queue.Queue()
+        self.post('confirm_board',answer)
+        while not self.cancel.is_set():
+            try:return answer.get(timeout=.1)
+            except queue.Empty:pass
+        return False
 
     def on_window(self,box):
         ready=threading.Event()
@@ -202,6 +210,14 @@ class App:
                 ready.set()
             elif kind=='line' and self.popup:
                 t=self.text;t.config(state='normal');t.insert('end',a[0]+'\n');t.delete('1.0','end-160lines');t.see('end');t.config(state='disabled')
+            elif kind=='confirm_board':
+                ok=False
+                try:
+                    if not self.cancel.is_set():
+                        self.state.set('等待确认：旧断点与盘面不符')
+                        ok=messagebox.askyesno('从当前盘面继续？','三轮读盘一致，但与旧断点不符。若已换局或手动推进，请选“是”备份旧断点并重新规划。\n\n选“是”后请在 15 秒内用 Alt+Tab 切回游戏，程序会重新核对并接管鼠标。\n不确定请选“否”，保留断点并停止。',default='no',parent=self.root)
+                        if ok:self.state.set('请切回游戏，复核后自动接管鼠标')
+                finally:a[0].put(ok)
             elif kind=='done':
                 self.running=False;self.popup.destroy();self.popup=None;self.state.set(a[0][:23]);self.start_btn.config(state='normal');self.stop_btn.config(state='disabled')
                 if not self.busy:self.update_btn.config(state='normal')
