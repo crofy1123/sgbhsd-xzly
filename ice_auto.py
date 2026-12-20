@@ -215,6 +215,32 @@ def white_rectangle6(grid, jewels):
     return max(means)-min(means)<=8
 
 
+def blue_side_T(grid, jewels):
+    # 2x3 横向 T（四格）：中排两格均为宝石，同一列上下两块浅蓝冰，另两个角为背景。
+    if len(grid)!=6 or not all(grid) or set(jewels)!={(0,1),(1,1)}:
+        return None
+    for cell in (2,3):
+        m,sd,sat,pct,edge=grid[cell]
+        if pct<18 or sd<24 or sat<100 or edge<20:
+            return None
+    hits=[]
+    for col in (0,1):
+        ice=[grid[col],grid[4+col]]
+        if not all(179<=m<=201 and 12<=sd<=38 and 70<=sat<=102 and pct<=8 and edge>=8
+                   for m,sd,sat,pct,edge in ice):
+            continue
+        if abs(ice[0][0]-ice[1][0])>8:
+            continue
+        gaps=[grid[1-col],grid[5-col]]
+        if not all(m<215 and sd<=12 and pct<=4 and edge<=6 for m,sd,sat,pct,edge in gaps):
+            continue
+        hits.append(col)
+    if len(hits)==1:
+        col=hits[0]
+        return sorted([(col,0),(0,1),(1,1),(col,2)],key=lambda t:(t[1],t[0]))
+    return None
+
+
 def white_column5(grid,gem_rows):
     # 宝石行由连通域给出，必须与逐格纹理一一对应。
     if not 2<=len(gem_rows)<=3 or len(set(gem_rows))!=len(gem_rows) or not set(gem_rows)<=set(range(5)):
@@ -305,6 +331,75 @@ def clipped_elbow(box, sx, ty, samples):
         if any(f[4]>10 for i,f in enumerate(samples) if i//5 in (0,4) or i%5 in (0,4)):
             continue
         return (sx-64,y+h-129,129,129),cells
+
+
+def tile_kind(f):
+    if f is None:
+        return '?'
+    m,d,s,g,e=f
+    if g>=32 and d>=32 and s>=105 and e>=16:
+        return 'G'
+    if g<=4:
+        if 223<=m<=244 and 9<=d<=28 and s<=48 and 5<=e<=16:
+            return 'W'
+        if 178<=m<=206 and 14<=d<=28 and 74<=s<=105 and 7<=e<=19:
+            return 'B'
+        if m<218 and d<=11 and e<=5:
+            return '.'
+    return '?'
+
+
+def grid_shape(grid,w,h):
+    if len(grid)!=w*h or not (1<=w<=5 and 1<=h<=5):
+        return None
+    kinds=list(map(tile_kind,grid))
+    colors=set(kinds)-{'G','.'}
+    if '?' in kinds or len(colors)>1:
+        return None
+    cells=[(i%w,i//w) for i,k in enumerate(kinds) if k!='.']
+    gems=[(i%w,i//w) for i,k in enumerate(kinds) if k=='G']
+    if valid_shape(cells,w,h):
+        return cells,gems
+
+
+def recover_grid(box,sx,ty,sample,audit):
+    # 每轴至少保留一条原始边；可由上沿或下沿反推中心，不按面积选最大形状。
+    x,y,bw,bh=box
+    hits={}
+    for w in range(1,6):
+        left=sx-43*w//2
+        if not (-5<=43*w-bw<=36 and min(abs(x-left),abs(x+bw-left-43*w))<=5):
+            continue
+        for h in range(1,6):
+            if not -5<=43*h-bh<=36 or max(43*w-bw,43*h-bh)<=12:
+                continue
+            for top in dict.fromkeys((ty-43*h//2,y,y+bh-43*h)):
+                if abs(top+43*h//2-ty)>19 or min(abs(top-y),abs(top+43*h-y-bh))>5:
+                    continue
+                rect=(left,top,43*w,43*h)
+                probes=[]
+                for shift in (0,3):
+                    grid=[sample(left+21+43*u+shift,top+21+43*v-shift)
+                          for v in range(h) for u in range(w)]
+                    probes.append(grid)
+                audit.append((rect,probes))
+                shape=grid_shape(probes[0],w,h)
+                if not shape or len(shape[0])<2 or shape!=grid_shape(probes[1],w,h):
+                    continue
+                # 外圈仍在槽位内的格心必须是背景，防止截短长条或漏掉侧翼。
+                ring=[(left+21+43*u,top+21+43*v) for u in range(-1,w+1) for v in range(-1,h+1)
+                      if u in (-1,w) or v in (-1,h)]
+                outer=[sample(a,b) for a,b in ring if abs(a-sx)<=90 and abs(b-(top+43*h//2))<=90]
+                if any(tile_kind(f)!='.' for f in outer):
+                    continue
+                key=tuple(map(tuple,shape))
+                if key in hits and abs(hits[key][0][1]-top)>6:
+                    raise ValueError('通用格点抓取中心冲突')
+                hits.setdefault(key,(rect,*shape))
+    if len(hits)==1:
+        return next(iter(hits.values()))
+    if hits:
+        raise ValueError('通用格点存在多个冲突形状')
 
 
 def recognize(img,why=None,expected=None,vision=None):
@@ -545,6 +640,15 @@ def recognize(img,why=None,expected=None,vision=None):
                 anchored_cards[sx]=(rect,cells,jewels)
                 boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
                 continue
+            # 斜双格（1颗宝石 + 1块对角线冰块）：空槽虚影比真实冰块暗且
+            # 没有高饱和底边。只有另外两角独立判空，才确认是两格而非小L。
+            if (len(cells)==2 and len(blank)==2 and len(jewels)==len(anchors)==1 and
+                    cells[0][0]+cells[1][0]==1 and cells[0][1]+cells[1][1]==1):
+                rect=(sx-43,ty-43,86,86)
+                anchored_cards[sx]=(rect,cells,jewels)
+                boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
+                diagnostics.setdefault('diagonal_light',[]).append((sx,ty,cells,jewels))
+                continue
         # 超宽轮廓中的浅蓝竖五连：高饱和底边可侵入格心，另用宝石连通域交叉确认。
         if len(local)==1 and len(anchors)>=2:
             lx,ly,lw,lh=local[0]
@@ -590,14 +694,20 @@ def recognize(img,why=None,expected=None,vision=None):
         # 残缺白色大 L：以宝石连通域核对格心，按宝石位置校正纵向偏移。
         if len(local)==1 and 1<=len(anchors)<=3:
             lx,ly,lw,lh=local[0]
-            if abs(lx+lw/2-sx)<=7 and abs(lw-129)<=7 and 96<=lh<=135:
+            wide=abs(lx+lw/2-sx)<=7 and abs(lw-129)<=7
+            # 白冰与雪地粘连时，右侧白格可能没有轮廓，框中心随之左偏。
+            # 只在框仍覆盖本槽位且 5x5 逐格复核通过时接受，不按宽度猜形状。
+            clipped=(80<=lw<=118 and sx-68<=lx<=sx+10 and sx-10<=lx+lw<=sx+68
+                     and ly<=ty-10 and ly+lh>=ty+20)
+            if (wide or clipped) and 96<=lh<=135:
                 jewels=[]; centers=[]
                 for ax,ay in anchors:
                     u=round((ax-sx)/43)+1; v=round((ay-ty)/43)+1
                     if not (0<=u<=2 and 0<=v<=2 and abs(ax-sx-43*(u-1))<=7):
                         break
                     jewels.append((u,v)); centers.append(ay-43*(v-1))
-                if len(set(jewels))==len(anchors) and max(centers)-min(centers)<=6:
+                if (len(centers)==len(anchors) and len(set(jewels))==len(anchors)
+                        and max(centers)-min(centers)<=6):
                     mid=round(float(np.median(centers)))
                     if abs(mid-ty)<=14:
                         grid=[tile_features(gray,hsv,gem,sx+dx,ty+dy) for dy in (-86,-43,0,43,86) for dx in (-86,-43,0,43,86)]
@@ -689,6 +799,13 @@ def recognize(img,why=None,expected=None,vision=None):
                         anchored_cards[sx]=(rect,cells,jewels)
                         boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
                         diagnostics.setdefault('white_rectangle6',[]).append((sx,mid,jewels))
+                        break
+                    cells=blue_side_T(grid,jewels)
+                    if cells:
+                        rect=(sx-43,mid-64,86,129)
+                        anchored_cards[sx]=(rect,cells,jewels)
+                        boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
+                        diagnostics.setdefault('blue_side_T',[]).append((sx,mid,cells,jewels))
                         break
             rect=(round(sx-21.5*cols),round(mid-21.5*rows),43*cols,43*rows)
             cells=[]; jewels=[]; valid=True
@@ -1677,12 +1794,13 @@ class Checkpoint:
                     c,r=min(x,a),min(y,b)
                     if plan.apply(d['board'],[(x-c,y-r),(a-c,b-r)],c,r)==(st[0],0):
                         return 'diagonal2'
-        # 旧版可能把斜双格读成小 L。只认同一位置、无消除、两格均新增且余牌完全一致。
+        # 旧版可能把斜双格读成小 L，甚至误算消线。只认同一位置，实盘仅两格新增且无消除。
         if (len(piece['cells'])==3 and piece['w']==piece['h']==2 and expected[1]
-                and shapes(st[1])==expected[1] and st[0]!=d['board']):
+                and shapes(st[1])==expected[1] and len(st[1])==len(old)-1
+                and st[0]!=d['board']):
             diag=[cell for cell in piece['cells'] if (1-cell[0],1-cell[1]) in piece['cells']]
             hits=[(c,r) for c,r in plan.all_moves(d['board'],piece)
-                  if len(diag)==2 and plan.apply(d['board'],piece['cells'],c,r)==(expected[0],0)
+                  if len(diag)==2 and plan.apply(d['board'],piece['cells'],c,r)[0]==expected[0]
                   and plan.apply(d['board'],diag,c,r)==(st[0],0)]
             if len(hits)==1:
                 return 'diagonal2'
