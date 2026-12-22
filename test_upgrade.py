@@ -11,6 +11,75 @@ SNOW=(164,6,80,0,3)
 BLUE=(186,22,86,0,13)
 
 class Upgrade(unittest.TestCase):
+    def test_snow_diagonal_bottom(self):
+        for cells in ([(2,0),(1,1),(0,2)],[(0,0),(1,1),(2,2)]):
+            pts={(560+43*u+d,810+43*v-d):(234+d,11,25,0,7) for u,v in cells for d in (0,3)}
+            pts[603,939]=(140,12,93,0,4)
+            def read():return recover_grid((540,805,128,113),603,868,lambda x,y:pts.get((x,y),SNOW),[])
+            self.assertEqual(read(),((539,789,129,129),cells,[]))
+            for f in [BLUE,(234,11,25,0,7),(167,74,144,61,27)]:
+                pts[603,939]=f
+                self.assertIsNone(read())
+            pts[603,939]=SNOW
+            for d in (0,3):pts[603+d,810-d]=(234,11,25,0,7)
+            hit=read()
+            self.assertTrue(hit is None or (1,0) in hit[1])
+
+    def test_top_clipping(self):
+        from ice_auto import clipped_top_only,unchanged_tray
+        p=dict(cells=[(0,0),(1,0),(2,0),(1,1)],box=(538,811,129,86),src=(1503,1187),gems=[])
+        q=dict(p,box=(538,816,129,86),src=(1503,1188))
+        bd=[[0]*8 for _ in range(8)]
+        old=(bd,[p],(940,406,676,680))
+        box=(940,427,676,659)
+        new=(bd,[q],box)
+        self.assertFalse(unchanged_tray(new,old))
+        self.assertTrue(clipped_top_only(new,old))
+        for b in [(940,427,676,680),(950,427,676,659),(940,440,676,646),(940,427,666,659)]:
+            self.assertFalse(clipped_top_only((bd,[q],b),old))
+        for change in [dict(src=(1503,1192)),dict(gems=[(1,0)]),dict(cells=p['cells'][:-1]),dict(box=(308,816,129,86))]:
+            self.assertFalse(clipped_top_only((bd,[dict(q,**change)],box),old))
+        self.assertFalse(clipped_top_only(([[1]*8]+bd[1:],[q],box),old))
+
+    def test_single_diagonal_missing_component(self):
+        import cv2, json
+        from unittest.mock import patch
+        from ice_auto import recognize
+        root=Path(__file__).parent/'fix-2.4.11'
+        frame=root/'ice_diagnostics/frame2.jpg'
+        if not frame.exists():self.skipTest('本地诊断图未随代码分发')
+        original=cv2.connectedComponentsWithStats
+        def omit(mask,*args,**kw):
+            if mask.shape==(217,222):mask=mask*0
+            return original(mask,*args,**kw)
+        with patch.object(cv2,'connectedComponentsWithStats',omit):
+            st=recognize(cv2.imread(str(frame)))
+        self.assertEqual([p['cells'] for p in st[1]],[[(0,0),(1,1),(2,2)]])
+        self.assertEqual(st[1][0]['gems'],[(2,2)])
+        cp=Checkpoint(root/'ice_checkpoint.json')
+        cp.data=json.loads(cp.path.read_text(encoding='utf8'))
+        self.assertEqual(cp.classify(st),'applied')
+
+    def test_grip_level90(self):
+        from ice_auto import grip_inside
+        p=dict(box=(319,811,88,87),w=2,h=2,cells=[(1,0),(0,1),(1,1)])
+        box=(940,406,676,680)
+        self.assertTrue(grip_inside(box,p,(1,0),(1300,1187)))
+        self.assertFalse(grip_inside(box,p,(0,0),(1259,1187)))
+        for pt in [(943,931),(902,936),(943,936),(1259,1228)]:
+            self.assertFalse(grip_inside(box,p,(1,0),pt))
+
+    def test_level90_replay(self):
+        import cv2
+        from ice_auto import recognize,grip_inside
+        path=Path(__file__).parent/'fix-2.4.10/ice_diagnostics/frame2.jpg'
+        if not path.exists():self.skipTest('本地诊断图未随代码分发')
+        _,pieces,box=recognize(cv2.imread(str(path)))
+        self.assertEqual([p['src'] for p in pieces],[(288,620),(451,636)])
+        for p in pieces:
+            for cell,pt in p['points'].items():
+                self.assertTrue(grip_inside(box,p,cell,pt))
+
     def test_white_zigzag_snow(self):
         grids=[[(202,6,43,0,2),(234,11,26,0,8),(171,76,139,59,26),(234,11,26,0,7),(234,10,26,0,7),(154,8,85,0,4)],
                [(203,6,42,0,2),(237,12,22,0,7),(179,86,125,55,25),(237,12,22,0,7),(236,12,22,0,7),(155,7,83,0,3)]]
@@ -81,6 +150,22 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(hit[1],[(0,0),(1,0),(2,0),(0,1),(1,1),(2,1)])
         ring=white
         self.assertIsNone(recover_grid((540,811,130,86),603,861,sample,[]))
+
+    def test_gem_diagonal_endpoint(self):
+        white=(234,10,25,0,7);gem=(167,72,140,56,25)
+        for side in (-1,1):
+            for vertical in (-1,1):
+                box=(539 if side<0 else 583,832 if vertical>0 else 789,87,86)
+                anchor=(603+43*side,853+43*vertical)
+                points={(603,853):white,anchor:gem,(603-43*side,853-43*vertical):white}
+                def sample(x,y):return next((f for (a,b),f in points.items() if abs(a-x)<=5 and abs(b-y)<=5),SNOW)
+                def read(pos):return recover_grid(box,603,853+vertical*12,sample,[],pos)
+                hit=read(anchor)
+                self.assertEqual(hit[2],[(1+side,1+vertical)])
+                self.assertEqual(len(hit[1]),3)
+                self.assertIsNone(read((603,853)))
+                points.pop((603-43*side,853-43*vertical))
+                self.assertIsNone(read(anchor))
 
     def test_clipped_white_diagonal(self):
         white=(234,10,25,0,7)

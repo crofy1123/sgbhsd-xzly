@@ -363,7 +363,7 @@ def grid_shape(grid,w,h):
         return cells,gems
 
 
-def recover_grid(box,sx,ty,sample,audit):
+def recover_grid(box,sx,ty,sample,audit,gem_anchor=None):
     # 轮廓可能基本完整但固定 5x5 采样与偶数列错位，不能只恢复残缺框。
     x,y,bw,bh=box
     # 白色斜三格缺一个端点时，残框是偏心的 2×2；按保留的边反推中心。
@@ -378,8 +378,15 @@ def recover_grid(box,sx,ty,sample,audit):
             rect=(sx-64,top,129,129)
             probes=[[sample(sx+43*(u-1)+d,top+21+43*v-d) for v in range(3) for u in range(3)] for d in (0,3)]
             audit.append((rect,probes))
-            if all(all(tile_kind(f)==('W' if (i%3,i//3) in diagonal else '.') for i,f in enumerate(grid)) for grid in probes):
-                hits[tuple(diagonal)]=(rect,diagonal,[])
+            kinds={pt:'W' for pt in diagonal}
+            jewels=[]
+            if gem_anchor is not None:
+                ax,ay=gem_anchor
+                if abs(ax-(sx+43*(end_x-1)))>6 or abs(ay-(top+21+43*end_y))>6:continue
+                jewels=[(end_x,end_y)]
+                kinds[end_x,end_y]='G'
+            if all(all(tile_kind(f)==kinds.get((i%3,i//3),'.') for i,f in enumerate(grid)) for grid in probes):
+                hits[tuple(diagonal)]=(rect,diagonal,jewels)
         if len(hits)>1:raise ValueError('斜三格端点冲突')
         if hits:return next(iter(hits.values()))
     hits={}
@@ -440,7 +447,16 @@ def recover_grid(box,sx,ty,sample,audit):
                         and all(sum(tile_kind(f)=='W' for f in g)==3 and
                                 max(f[0] for f in g if tile_kind(f)=='W')-
                                 min(f[0] for f in g if tile_kind(f)=='W')<=5 for g in probes))
-                if side_t or zigzag:
+                # 白色斜三格上沿融雪：底边和双采样九格一致才容许外圈弱雪纹。
+                white_diag=((w,h)==(3,3) and abs(bw-129)<=4 and 105<=bh<=124
+                            and top==y+bh-129 and not shape[1]
+                            and shape[0] in ([(2,0),(1,1),(0,2)],[(0,0),(1,1),(2,2)])
+                            and all(sum(tile_kind(f)=='W' for f in g)==3 and
+                                    max(f[0] for f in g if tile_kind(f)=='W')-
+                                    min(f[0] for f in g if tile_kind(f)=='W')<=5 for g in probes))
+                if white_diag:
+                    audit.append(('diagonal_ring',list(zip(ring,outer))))
+                if side_t or zigzag or white_diag:
                     outer=[f for (a,b),f in zip(ring,outer) if not (abs(b-center)>70 and f and
                            f[0]<=222 and f[1]<=18 and f[3]<=4 and f[4]<=5)]
                 if any(tile_kind(f)!='.' and not (solid and f and f[0]<214 and f[1]<=18
@@ -571,6 +587,18 @@ def recognize(img,why=None,expected=None,vision=None):
         gem_regions[sx]=int(max(stats[1:,4],default=0))
         anchors=[(cx+sx-111,cy+(ty-108)) for (_,_,ww,hh,area),(cx,cy) in zip(stats[1:],centroids[1:])
                  if area>=100 and 12<=ww<=36 and 12<=hh<=36]
+        # 单张偏心残框会带偏托盘扫描范围。直接验证两个可能端点，
+        # 不依赖整槽连通域数量；仍要求两次九宫格采样都吻合。
+        if len(boxes)==1:
+            lx,ly,lw,lh=boxes[0]
+            delta=lx+lw/2-sx
+            if 81<=lw<=91 and 81<=lh<=91 and 17<=abs(delta)<=26:
+                ex=sx+(43 if delta>0 else -43)
+                ends=[(ex,ey) for ey in (ly+21,ly+lh-22)
+                      if all(tile_kind(tile_features(gray,hsv,gem,ex+d,ey-d))=='G' for d in (0,3))]
+                diagnostics['diagonal_probe']=(ty,anchors,ends)
+                if len(ends)==1:
+                    anchors=ends
         if not anchors:
             continue
         # 只剩一张牌时，雪地吞掉白冰上沿会带偏 ty。以中间宝石独立校准竖三格。
@@ -600,6 +628,22 @@ def recognize(img,why=None,expected=None,vision=None):
                             ty=mid
                         break
                 if sx in anchored_cards:
+                    continue
+        # 偏心双格可能是斜三格残框。必须同时匹配端点宝石和两组九格采样。
+        if len(local)==len(anchors)==1:
+            lx,ly,lw,lh=local[0]
+            if 81<=lw<=91 and 81<=lh<=91 and 17<=abs(lx+lw/2-sx)<=26:
+                audit=diagnostics.setdefault('grid_probes',{}).setdefault(sx,[])
+                try:
+                    hit=recover_grid(local[0],sx,ty,lambda a,b:tile_features(gray,hsv,gem,a,b),audit,anchors[0])
+                except ValueError as exc:
+                    return reject(f'{exc}，槽位 {sx}')
+                if hit and hit[2]:
+                    diagnostics.setdefault('grid_recovered',{})[sx]=(local[0],*hit)
+                    anchored_cards[sx]=hit
+                    boxes[boxes.index(local[0])]=hit[0]
+                    if len(boxes)==1:
+                        ty=hit[0][1]+64
                     continue
         # 雪地可能吞掉斜双格的白冰端。按宝石反推中心，不依赖偏移的托盘高度。
         if len(anchors)==1 and len(local)==1:
@@ -2239,19 +2283,55 @@ def unchanged_tray(a,b):
     return True
 
 
+def clipped_top_only(fresh,planned):
+    # 仅在第二轮独立复核后，允许原近方形棋盘的上沿向内收缩。
+    if not fresh or not planned or not planned[1]:
+        return False
+    x,y,w,h=planned[2]
+    xx,yy,ww,hh=fresh[2]
+    if not (abs(w-h)<=w*.012 and 3<yy-y<=w*.04 and hh<h and
+            max(abs(xx-x),abs(xx+ww-x-w),abs(yy+hh-y-h))<=2):
+        return False
+    if not unchanged_tray((fresh[0],fresh[1],planned[2]),planned):
+        return False
+    return all(max(abs(i-j) for i,j in zip(p['src'],q['src']))<=3
+               for p,q in zip(fresh[1],planned[1]))
+
+
+def grip_inside(box,p,cell,src):
+    # 从实际抓点反投影到托盘；不信任缓存的 points，也不接受 L 形空格。
+    x,y,w,h=box
+    bx,by,bw,bh=p['box']
+    if cell not in p['cells'] or min(w,h,bw,bh)<=0:
+        return False
+    u=((src[0]-x)*723/w-bx)*p['w']/bw
+    v=((src[1]-y)*725/h-by)*p['h']/bh
+    return (y+h<src[1] and x<=src[0]<x+w and
+            abs(u-cell[0]-.5)<=.35 and abs(v-cell[1]-.5)<=.35)
+
+
 def try_drag(desktop,st,p,dst,expected,book,limit):
     index=next(i for i,q in enumerate(st[1]) if q is p)
     original=p
     for attempt,(key,src,end) in enumerate(book.candidates(original,st[2],dst,limit),1):
         fresh=stable(desktop,(st[0],shapes(st[1])))
         if not unchanged_tray(fresh,st):
+            initial=fresh
             fresh=confirmed_read(desktop,desktop.cp)
-            if not unchanged_tray(fresh,st):
+            if (same_view(initial,fresh) and clipped_top_only(initial,st)
+                    and clipped_top_only(fresh,st)):
+                trace('board_top_rechecked',planned=st[2],observed=fresh[2])
+                print('多帧复核仅棋盘上沿内缩，保留原落点，使用最新抓点',flush=True)
+            elif not unchanged_tray(fresh,st):
                 desktop.cp.fault('操作前画面变化')
                 raise SystemExit('操作前画面变化，取消拖动')
         cell=(key[1]%5,key[1]//5)
         p=fresh[1][index]
         src=tuple(v+new-old for v,new,old in zip(src,p['points'][cell],original['points'][cell]))
+        if not grip_inside(fresh[2],p,cell,src):
+            trace('invalid_grip',src=src,cell=cell,source=snapshot(fresh))
+            desktop.cp.fault('抓点偏离手牌实体格')
+            raise SystemExit('抓点偏离手牌实体格，已取消拖动')
         print(f'抓取 {attempt}/{limit}: {src} -> {end}',flush=True)
         cp=desktop.cp
         if cp.frames:
