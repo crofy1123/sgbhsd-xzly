@@ -363,6 +363,65 @@ def grid_shape(grid,w,h):
         return cells,gems
 
 
+def gem_side_t(box,sx,ty,anchors,sample,audit):
+    # 四个独立宝石反推格网；两个空角都必须实测为背景。
+    x,y,w,h=box
+    if not (len(anchors)==4 and 82<=w<=91 and 105<=h<=133 and abs(x+w/2-sx)<=9):return None
+    left=round(min(ax for ax,ay in anchors))-21
+    top=round(min(ay for ax,ay in anchors))-21
+    if abs(left+43-x-w/2)>5 or abs(top+129-y-h)>6 or abs(top+64-ty)>24:return None
+    cells=[]
+    for ax,ay in anchors:
+        u=round((ax-left-21)/43); v=round((ay-top-21)/43)
+        if abs(ax-left-21-43*u)>5 or abs(ay-top-21-43*v)>5:return None
+        cells.append((u,v))
+    if not any(set(cells)=={(s,0),(s,1),(s,2),(1-s,1)} for s in (0,1)):return None
+    cells.sort(key=lambda p:(p[1],p[0]))
+    for d in (0,2):
+        grid=[sample(left+21+43*u+d,top+21+43*v-d) for v in range(3) for u in range(2)]
+        audit.append((box,anchors,d,grid))
+        if grid_shape(grid,2,3)!=(cells,cells):return None
+    return (left,top,86,129),cells,cells.copy()
+
+
+def vertical_l_rect(box,sx,cy,anchor,u,v):
+    # 完整蓝冰边缘可能超出固定槽框；只采用与短边宝石对齐的实测轮廓。
+    x,y,w,h=box
+    ax,ay=anchor
+    if (83<=w<=90 and 124<=h<=133 and abs(x+w/2-sx)<=6 and abs(y+h/2-cy)<=5
+            and abs(ax-x-(u+.5)*w/2)<=4 and abs(ay-y-(v+.5)*h/3)<=5):
+        return box
+    return (sx-43,cy-64,86,129)
+
+
+def full_elbow_rect(sx,ty,local,anchors,jewels):
+    # 完整大 L 以实测边界为准，避免固定槽心截去蓝冰侧边。
+    if len(local)==1 and len(anchors)==len(jewels)>=2:
+        x,y,w,h=local[0]
+        if (126<=w<=133 and 126<=h<=133 and abs(x+w/2-sx)<=8 and abs(y+h/2-ty)<=7
+                and all(sum(abs(ax-x-(u+.5)*w/3)<=5 and abs(ay-y-(v+.5)*h/3)<=5
+                            for ax,ay in anchors)==1 for u,v in jewels)):
+            return local[0]
+    return (sx-64,ty-64,129,129)
+
+
+def shifted_diagonal(box,sx,ty,anchor,sample,audit):
+    x,y,w,h=box
+    cx,cy=map(round,anchor)
+    if not (81<=w<=91 and 81<=h<=91 and abs(cx-sx)<=9 and abs(cy-ty)<=24
+            and 17<=abs(x+w/2-cx)<=26 and 17<=abs(y+h/2-cy)<=26):return None
+    u=int(x+w/2>cx)*2; v=int(y+h/2>cy)*2
+    cells=sorted([(u,v),(1,1),(2-u,2-v)],key=lambda p:p[1])
+    rect=(cx-64,cy-64,129,129)
+    probes=[[sample(cx+43*(i-1)+d,cy+43*(j-1)-d) for j in range(3) for i in range(3)] for d in (0,-2)]
+    audit.append((rect,probes))
+    for grid in probes:
+        if grid_shape(grid,3,3)!=(cells,[(1,1)]):return None
+        white=[f[0] for f in grid if tile_kind(f)=='W']
+        if len(white)!=2 or abs(white[0]-white[1])>5:return None
+    return rect,cells,[(1,1)]
+
+
 def recover_grid(box,sx,ty,sample,audit,gem_anchor=None):
     # 轮廓可能基本完整但固定 5x5 采样与偶数列错位，不能只恢复残缺框。
     x,y,bw,bh=box
@@ -382,9 +441,14 @@ def recover_grid(box,sx,ty,sample,audit,gem_anchor=None):
             jewels=[]
             if gem_anchor is not None:
                 ax,ay=gem_anchor
-                if abs(ax-(sx+43*(end_x-1)))>6 or abs(ay-(top+21+43*end_y))>6:continue
-                jewels=[(end_x,end_y)]
-                kinds[end_x,end_y]='G'
+                # 残框可能保留中央宝石与一端白冰。仍需两次采样确认另外八格。
+                if abs(ax-sx)<=8 and abs(ay-(top+64))<=8:
+                    jewels=[(1,1)]
+                elif abs(ax-(sx+43*(end_x-1)))<=6 and abs(ay-(top+21+43*end_y))<=6:
+                    jewels=[(end_x,end_y)]
+                else:
+                    continue
+                kinds[jewels[0]]='G'
             if all(all(tile_kind(f)==kinds.get((i%3,i//3),'.') for i,f in enumerate(grid)) for grid in probes):
                 hits[tuple(diagonal)]=(rect,diagonal,jewels)
         if len(hits)>1:raise ValueError('斜三格端点冲突')
@@ -470,6 +534,163 @@ def recover_grid(box,sx,ty,sample,audit,gem_anchor=None):
         return next(iter(hits.values()))[1]
     if hits:
         raise ValueError('通用格点存在多个冲突形状')
+
+
+def snow_corner_elbow(grid,plain,gems):
+    # 只校正两端宝石的大 L：唯一多出的对角必须是平滑背景，其他八格全部吻合。
+    if len(grid)!=9 or len(gems)!=2 or len(plain)!=4:return None
+    for x in (0,2):
+        for y in (0,2):
+            tips={(x,2-y),(2-x,y)}
+            ice={(x,y),(x,1),(1,y)}
+            if set(gems)!=tips or set(plain)!=ice|{(2-x,2-y)}:continue
+            kinds=['G' if (u,v) in tips else 'B' if (u,v) in ice else '.' for v in range(3) for u in range(3)]
+            if list(map(tile_kind,grid))==kinds:
+                return sorted(ice,key=lambda pt:(pt[1],pt[0]))
+    return None
+
+
+def white_gem_grid23(box,sx,ty,anchor,sample,audit,second=None):
+    # 用本牌底边和水平中心定位，不随其他槽位的残框改变格心。
+    x,y,w,h=box
+    left=round(x+w/2)-43
+    top=y+h-129
+    anchors=[anchor] if second is None else sorted((anchor,second))
+    min_height=105 if second is None else 92
+    if not (82<=w<=90 and min_height<=h<=128 and abs(left+43-sx)<=10 and abs(top+64-ty)<=24):return None
+    shape=None
+    for d in (0,2):
+        def probe(u,v):return sample(left+21+43*u+d,top+21+43*v-d)
+        grid=[probe(u,v) for v in range(3) for u in range(2)]
+        sides=[probe(u,v) for u in (-1,2) for v in range(3)]
+        ends=[probe(u,v) for u in (0,1) for v in (-1,3)]
+        audit.append((box,anchors,d,grid,sides,ends))
+        hit=grid_shape(grid,2,3)
+        if not hit or len(hit[1])!=len(anchors) or (shape and shape!=hit):return None
+        # 按格心一一配对。同列宝石横坐标的亚像素抖动不能决定上下次序。
+        if second is not None:
+            rectangle=len(hit[0])==6 and hit[1]==[(0,1),(1,1)]
+            elbow=any(set(hit[0])=={(side,0),(side,1),(side,2),(1-side,end)}
+                      for side in (0,1) for end in (0,2))
+            if not (rectangle or elbow):return None
+        remaining=list(anchors)
+        for u,v in hit[1]:
+            matches=[p for p in remaining if abs(p[0]-left-21-43*u)<=5 and abs(p[1]-top-21-43*v)<=5]
+            if len(matches)!=1:return None
+            remaining.remove(matches[0])
+        ice=[f[0] for f in grid if tile_kind(f)=='W']
+        if len(ice)!=len(hit[0])-len(anchors) or not ice or max(ice)-min(ice)>5:return None
+        if any(tile_kind(f)!='.' for f in sides):return None
+        if not all(f and f[0]<=222 and f[1]<=18 and f[3]<=4 and f[4]<=5 for f in ends):return None
+        shape=hit
+    return ((left,top,86,129),*shape)
+
+
+def white_gem_four(box,sx,ty,anchor,sample,audit):
+    x,y,w,h=box
+    ax,ay=map(round,anchor)
+    top=y+h-172
+    row=round((ay-top-21)/43)
+    if not (39<=w<=49 and 140<=h<=170 and abs(top+86-ty)<=18 and
+            abs(ax-sx)<=10 and abs(x+w/2-ax)<=4 and 0<=row<4 and abs(ay-top-21-43*row)<=5):
+        return None
+    # 底边确定行号，宝石确定横向中心。双采样核实四格和十个外围空位。
+    for d in (0,2):
+        col=[sample(ax+d,top+21+43*i-d) for i in range(4)]
+        ring=[sample(ax+43*j+d,top+21+43*i-d) for j in (-1,1) for i in range(4)]
+        ring.extend(sample(ax+d,top+21+43*i-d) for i in (-1,4))
+        audit.append((box,anchor,row,d,col,ring))
+        if any(tile_kind(f)!='.' for f in ring) or tile_kind(col[row])!='G':return None
+        ice=[f for i,f in enumerate(col) if i!=row]
+        if not all(f and 224<=f[0]<=245 and 6<=f[1]<=22 and f[2]<45 and f[3]<=4 and 3<=f[4]<=16 for f in ice):return None
+        if max(f[0] for f in ice)-min(f[0] for f in ice)>6:return None
+    return (ax-21,top,43,172),[(0,i) for i in range(4)],[(0,row)]
+
+
+def blue_corner_three(box,sx,ty,anchor,sample,audit):
+    # 宽度完整、上沿截短；底角宝石及底边同时限定两行的位置。
+    x,y,w,h=box
+    ax,ay=map(round,anchor)
+    u=int(ax>x+w/2)
+    left,top=ax-21-43*u,ay-64
+    if not (82<=w<=91 and 54<=h<=76 and abs(left+43-sx)<=10 and abs(top+43-ty)<=20
+            and abs(left+43-x-w/2)<=4 and abs(top+86-y-h)<=4):return None
+    cells=[(u,0),(0,1),(1,1)]
+    for d in (0,2):
+        grid=[sample(left+21+43*i+d,top+21+43*j-d) for j in range(2) for i in range(2)]
+        audit.append((box,anchor,d,grid))
+        if grid_shape(grid,2,2)!=(cells,[(u,1)]):return None
+        ice=[f[0] for f in grid if tile_kind(f)=='B']
+        if len(ice)!=2 or abs(ice[0]-ice[1])>6:return None
+    return (left,top,86,86),cells,[(u,1)]
+
+
+def blue_gem_pair(box,sx,ty,anchor,sample,audit):
+    x,y,w,h=box
+    ax,ay=map(round,anchor)
+    if not (38<=w<=70 and 38<=h<=70 and 13<=abs(ax-sx)<=29 and
+            abs(ax-x-w/2)<=14 and abs(ay-y-h/2)<=14):
+        return None
+    dx=43 if ax<sx else -43
+    hits=[]
+    for dy in (-43,43):
+        if abs(ay+dy/2-ty)>25:continue
+        pts=((ax,ay),(ax+dx,ay+dy),(ax,ay+dy),(ax+dx,ay))
+        grids=[[sample(a+d,b-d) for a,b in pts] for d in (0,3)]
+        audit.append((anchor,dx,dy,grids))
+        kinds=[list(map(tile_kind,g)) for g in grids]
+        matches=[k==['G','B','.','.'] for k in kinds]
+        # 只允许宝石同排的空角出现弱雪斑；另一空角及两块实体必须双采样吻合。
+        if all(k==['G','B','.','?'] for k in kinds):
+            spot=[g[3] for g in grids]
+            if (all(f and 170<=f[0]<=180 and 12<=f[1]<=18 and 55<=f[2]<=66
+                    and f[3]==0 and 4<=f[4]<=6 for f in spot)
+                    and abs(spot[0][0]-spot[1][0])<=3 and abs(spot[0][2]-spot[1][2])<=3):
+                matches=[True,True]
+        if any(matches) and not all(matches):return None
+        if all(matches):
+            u,v=int(dx<0),int(dy<0)
+            hits.append(((ax-21-43*u,ay-21-43*v,86,86),[(v^u,0),(1-(v^u),1)],[(u,v)]))
+    if len(hits)==1:return hits[0]
+
+
+def missing_blue_column(sx,ty,local,anchors,sample,audit):
+    if len(anchors)!=2:return None
+    if local:
+        if len(local)!=1:return None
+        x,y,w,h=local[0]
+        if not (x==0 and sx==121 and 140<=w<=150 and 210<=h<=240):return None
+    (a,b),(c,d)=sorted(anchors,key=lambda p:p[1])
+    if abs(a-c)>4 or abs((a+c)/2-sx)>7 or abs(d-b-43)>4:return None
+    cx=round((a+c)/2);mid=round((b+d-43)/2)
+    row=round((mid-ty)/43)+2
+    if not 0<=row<=3:return None
+    mid-=43*(row-2)
+    if abs(mid-ty)>16:return None
+    for delta in (0,-2):
+        grid=[sample(cx+43*u+delta,mid+43*v-delta) for v in range(-2,3) for u in (-1,0,1)]
+        audit.append((sx,mid,anchors,delta,grid))
+        if any(tile_kind(f)!='.' for i,f in enumerate(grid) if i%3!=1):return None
+        ice=[]
+        for i,f in enumerate(grid[1::3]):
+            if i in (row,row+1):
+                if tile_kind(f)!='G':return None
+            elif f and 193<=f[0]<=206 and 11<=f[1]<=22 and 70<=f[2]<=95 and f[3]<=4 and 6<=f[4]<=15:
+                ice.append(f[0])
+            else:return None
+        if max(ice)-min(ice)>5:return None
+    return (cx-21,mid-107,43,215),[(0,i) for i in range(5)],[(0,row),(0,row+1)]
+
+
+def column5_rect(sx,ty,local,anchors):
+    # 完整窄框与宝石中心相符时保留实测横边，避免把蓝冰底边切到框外。
+    if len(local)==1 and anchors:
+        x,y,w,h=local[0]
+        center=x+w/2
+        if (41<=w<=47 and 207<=h<=219 and abs(y+h/2-ty)<=3 and
+                abs(center-sx)<=7 and all(abs(ax-center)<=4 for ax,ay in anchors)):
+            return (x,ty-107,w,215)
+    return (sx-21,ty-107,43,215)
 
 
 def filter_tray_controls(boxes):
@@ -604,6 +825,22 @@ def recognize(img,why=None,expected=None,vision=None):
         # 只剩一张牌时，雪地吞掉白冰上沿会带偏 ty。以中间宝石独立校准竖三格。
         local=[b for b in boxes if abs(b[0]+b[2]/2-sx)<111]
         # 上沿可能缺失。底边只用于分配行号，再用所有宝石独立反推中心。
+        if len(local)==1 and len(anchors)==4:
+            full=gem_side_t(local[0],sx,ty,anchors,lambda a,b:tile_features(gray,hsv,gem,a,b),
+                            diagnostics.setdefault('gem_side_t',[]))
+            if full:
+                anchored_cards[sx]=full
+                boxes[boxes.index(local[0])]=full[0]
+                if len(boxes)==1:ty=full[0][1]+64
+                continue
+        if len(local)==1 and len(anchors)==2 and 82<=local[0][2]<=90 and 92<=local[0][3]<=128:
+            full=white_gem_grid23(local[0],sx,ty,anchors[0],lambda a,b:tile_features(gray,hsv,gem,a,b),
+                                  diagnostics.setdefault('double_gem_grid23',[]),anchors[1])
+            if full:
+                anchored_cards[sx]=full
+                boxes[boxes.index(local[0])]=full[0]
+                if len(boxes)==1:ty=full[0][1]+64
+                continue
         if len(local)==1 and 2<=len(anchors)<=3:
             lx,ly,lw,lh=local[0]
             base=ly+lh-108
@@ -632,10 +869,13 @@ def recognize(img,why=None,expected=None,vision=None):
         # 偏心双格可能是斜三格残框。必须同时匹配端点宝石和两组九格采样。
         if len(local)==len(anchors)==1:
             lx,ly,lw,lh=local[0]
-            if 81<=lw<=91 and 81<=lh<=91 and 17<=abs(lx+lw/2-sx)<=26:
+            if 81<=lw<=91 and 81<=lh<=91 and 8<=abs(lx+lw/2-sx)<=35:
                 audit=diagnostics.setdefault('grid_probes',{}).setdefault(sx,[])
                 try:
-                    hit=recover_grid(local[0],sx,ty,lambda a,b:tile_features(gray,hsv,gem,a,b),audit,anchors[0])
+                    probe=lambda a,b:tile_features(gray,hsv,gem,a,b)
+                    hit=shifted_diagonal(local[0],sx,ty,anchors[0],probe,audit)
+                    if not hit and 17<=abs(lx+lw/2-sx)<=26:
+                        hit=recover_grid(local[0],sx,ty,probe,audit,anchors[0])
                 except ValueError as exc:
                     return reject(f'{exc}，槽位 {sx}')
                 if hit and hit[2]:
@@ -648,6 +888,49 @@ def recognize(img,why=None,expected=None,vision=None):
         # 雪地可能吞掉斜双格的白冰端。按宝石反推中心，不依赖偏移的托盘高度。
         if len(anchors)==1 and len(local)==1:
             ax,ay=map(round,anchors[0]); bx,by,bw,bh=local[0]
+            # 压缩截图可能仅保留斜三格端点。宝石距槽中心一整格，区别于斜双格。
+            if (38<=bw<=49 and 38<=bh<=49 and 37<=abs(ax-sx)<=50 and
+                    abs(bx+bw/2-ax)<=4 and abs(by+bh/2-ay)<=4):
+                u=2 if ax>sx else 0
+                for v in (0,2):
+                    cx=ax-43*(u-1);cy=ay-43*(v-1)
+                    if abs(cy-ty)>26:continue
+                    cells=sorted([(u,v),(1,1),(2-u,2-v)],key=lambda pt:pt[1])
+                    probes=[[tile_features(gray,hsv,gem,cx+43*(i-1)+d,cy+43*(j-1)-d)
+                             for j in range(3) for i in range(3)] for d in (0,2)]
+                    diagnostics.setdefault('single_end_grid',[]).append((sx,cx,cy,probes))
+                    if all(grid_shape(g,3,3)==(cells,[(u,v)]) and sum(tile_kind(f)=='W' for f in g)==2 for g in probes):
+                        rect=(cx-64,cy-64,129,129)
+                        anchored_cards[sx]=(rect,cells,[(u,v)])
+                        boxes[boxes.index(local[0])]=rect
+                        ty=tray_center(boxes)
+                        break
+                if sx in anchored_cards:continue
+            if 82<=bw<=90 and 105<=bh<=128:
+                grid23=white_gem_grid23(local[0],sx,ty,anchors[0],lambda a,b:tile_features(gray,hsv,gem,a,b),
+                                         diagnostics.setdefault('white_gem_grid23',[]))
+                if grid23:
+                    anchored_cards[sx]=grid23
+                    boxes[boxes.index(local[0])]=grid23[0]
+                    if len(boxes)==1:ty=grid23[0][1]+64
+                    continue
+            if len(boxes)==1 and 140<=bh<=170:
+                four=white_gem_four(local[0],sx,ty,anchors[0],lambda a,b:tile_features(gray,hsv,gem,a,b),
+                                    diagnostics.setdefault('white_gem_four',[]))
+                if four:
+                    anchored_cards[sx]=four
+                    boxes[0]=four[0]
+                    ty=four[0][1]+86
+                    continue
+            probe=lambda a,b:tile_features(gray,hsv,gem,a,b)
+            pair=blue_corner_three(local[0],sx,ty,anchors[0],probe,diagnostics.setdefault('blue_corner_probes',[]))
+            if not pair:
+                pair=blue_gem_pair(local[0],sx,ty,anchors[0],probe,diagnostics.setdefault('blue_pair_probes',[]))
+            if pair:
+                anchored_cards[sx]=pair
+                boxes[boxes.index(local[0])]=pair[0]
+                if len(boxes)==1:ty=pair[0][1]+43
+                continue
             if (36<=bw<=54 and 36<=bh<=54 and 16<=abs(ax-sx)<=27
                     and abs(bx+bw/2-ax)<=5 and abs(by+bh/2-ay)<=5
                     and gem[ay-11:ay+11,ax-11:ax+11].mean()>.35):
@@ -726,7 +1009,8 @@ def recognize(img,why=None,expected=None,vision=None):
                             and pct<=4 and edge>=8 for m,sd,sat,pct,edge in bar)
                             and max(f[0] for f in bar)-min(f[0] for f in bar)<=9
                             and all(f[0]<216 and f[1]<=12 and f[3]<=4 and f[4]<=6 for f in empty)):
-                        rect=(sx-43,cy-64,86,129)
+                        rect=vertical_l_rect(local[0],sx,cy,anchors[0],u,v)
+                        diagnostics.setdefault('vertical_L_edges',[]).append((sx,local[0],anchors[0],rect))
                         cells=[pos for pos in grid if pos[0]!=u or pos[1]==v]
                         anchored_cards[sx]=(rect,cells,[(u,v)])
                         boxes[boxes.index(local[0])]=rect
@@ -775,6 +1059,13 @@ def recognize(img,why=None,expected=None,vision=None):
                     anchored_cards[sx]=(rect,[(0,v) for v in range(5)],jewels)
                     boxes[boxes.index(local[0])]=rect
                     continue
+        if len(anchors)==2 and (not local or local[0][0]==0):
+            recovered=missing_blue_column(sx,ty,local,anchors,lambda a,b:tile_features(gray,hsv,gem,a,b),
+                                          diagnostics.setdefault('missing_blue_column',[]))
+            if recovered:
+                anchored_cards[sx]=recovered
+                boxes=[b for b in boxes if b not in local]+[recovered[0]]
+                continue
         # 竖五连末端可能与托盘按钮粘连。先验证五个格心和两侧，再替换轮廓。
         if len(gray)>=ty+108 and all(abs(ax-sx)<=7 for ax,ay in anchors):
             jewels=[]; valid=True
@@ -799,7 +1090,8 @@ def recognize(img,why=None,expected=None,vision=None):
                     if side.mean()>220 or side.std()>6:
                         valid=False
             if valid and len(jewels)==len(anchors):
-                rect=(sx-21,ty-107,43,215)
+                rect=column5_rect(sx,ty,local,anchors)
+                diagnostics.setdefault('column5_edges',[]).append((sx,local,anchors,rect))
                 anchored_cards[sx]=(rect,[(0,v) for v in range(5)],jewels)
                 boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
                 continue
@@ -811,7 +1103,8 @@ def recognize(img,why=None,expected=None,vision=None):
             # 只在框仍覆盖本槽位且 5x5 逐格复核通过时接受，不按宽度猜形状。
             clipped=(80<=lw<=118 and sx-68<=lx<=sx+10 and sx-10<=lx+lw<=sx+68
                      and ly<=ty-10 and ly+lh>=ty+20)
-            if (wide or clipped) and 96<=lh<=135:
+            short_elbow=wide and len(anchors)==2 and 90<=lh<96 and abs(ly+lh-ty-64)<=14
+            if short_elbow or ((wide or clipped) and 96<=lh<=135):
                 jewels=[]; centers=[]
                 for ax,ay in anchors:
                     u=round((ax-sx)/43)+1; v=round((ay-ty)/43)+1
@@ -822,8 +1115,10 @@ def recognize(img,why=None,expected=None,vision=None):
                         and max(centers)-min(centers)<=6):
                     mid=round(float(np.median(centers)))
                     if abs(mid-ty)<=14:
-                        grid=[tile_features(gray,hsv,gem,sx+dx,ty+dy) for dy in (-86,-43,0,43,86) for dx in (-86,-43,0,43,86)]
+                        sample_y=mid if short_elbow else ty
+                        grid=[tile_features(gray,hsv,gem,sx+dx,sample_y+dy) for dy in (-86,-43,0,43,86) for dx in (-86,-43,0,43,86)]
                         cells=white_elbow(grid,jewels)
+                        if short_elbow and (any(v!=2 for u,v in jewels) or abs(ly+lh-mid-64)>5):cells=None
                         diagnostics.setdefault('white_gem_grid',[]).append((sx,ty,mid,jewels,cells))
                         if cells:
                             rect=(sx-64,mid-64,129,129)
@@ -855,7 +1150,7 @@ def recognize(img,why=None,expected=None,vision=None):
         forms.extend({(x,i) for i in range(3)}|{(i,y) for i in range(3)}
                      for x in (0,2) for y in (0,2))
         if not unsure and len(jewels)==len(anchors) and set(cells) in forms:
-            rect=(sx-64,ty-64,129,129)
+            rect=full_elbow_rect(sx,ty,local,anchors,jewels) if len(cells)==5 else (sx-64,ty-64,129,129)
             anchored_cards[sx]=(rect,cells,jewels)
             boxes=[b for b in boxes if abs(b[0]+b[2]/2-sx)>111]+[rect]
             continue
@@ -1293,6 +1588,15 @@ def recognize(img,why=None,expected=None,vision=None):
             if sx in anchored_cards:
                 rect,full,gems=anchored_cards[sx]
                 plain=[cell for cell in full if cell not in gems]
+            if (cols==rows==3 and sx not in anchored_cards and len(gems)==2 and len(plain)==4
+                    and abs(bw-129)<=5 and abs(bh-129)<=5):
+                grid=[tile_features(gray,hsv,gem,round(bx+(u+.5)*bw/3),round(by+(v+.5)*bh/3))
+                      for v in range(3) for u in range(3)]
+                corrected=snow_corner_elbow(grid,plain,gems)
+                if corrected:
+                    diagnostics.setdefault('snow_corner_elbow',[]).append((b,grid,plain,corrected))
+                    plain=corrected
+                    anchored_cards[sx]=(b,plain+gems,gems)
             # 对角双宝石：雪花会抬高空角的纹理方差。两空角都必须是低饱和雪地，
             # 且不存在冰砖底边；不能仅凭两颗宝石排除真实的 L 形或方块。
             if (cols==rows==2 and len(gems)==2 and sx not in anchored_cards and
@@ -1315,8 +1619,10 @@ def recognize(img,why=None,expected=None,vision=None):
         if sx in anchored_cards:
             p['anchored']=True
         # 不允许托盘中清晰可见的宝石落在识别框之外。
-        if (int(gem[ty-107:ty+108,sx-110:sx+110].sum())-
-                int(gem[max(ty-107,by):min(ty+108,by+bh),max(sx-110,bx):min(sx+110,bx+bw)].sum())>100):
+        outside=int(gem[ty-107:ty+108,sx-110:sx+110].sum())-int(
+            gem[max(ty-107,by):min(ty+108,by+bh),max(sx-110,bx):min(sx+110,bx+bw)].sum())
+        if outside>100:
+            diagnostics['outside_gem_pixels']=(sx,b,outside)
             return reject(f'手牌轮廓遗漏宝石，槽位 {sx}')
         # 有宝石证据时不允许旧预期通过纯灰度候选覆盖真实形状。
         if (expected and bd==expected[0] and len(boxes)==1 and sum(expected[1].values())==1

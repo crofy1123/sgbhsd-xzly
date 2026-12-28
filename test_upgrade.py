@@ -11,6 +11,182 @@ SNOW=(164,6,80,0,3)
 BLUE=(186,22,86,0,13)
 
 class Upgrade(unittest.TestCase):
+    def test_large_elbow_snow_corner(self):
+        from ice_auto import snow_corner_elbow
+        g=[(187,42,174,68,23),(200,7,46,0,2),(199,10,47,0,3),(186,21,86,0,11),(177,7,66,0,2),(175,8,67,0,2),(187,21,85,0,12),(187,21,85,0,12),(158,62,154,67,31)]
+        ice=[(0,1),(0,2),(1,2)];gems=[(0,0),(2,2)]
+        def read():return snow_corner_elbow(g,ice+[(2,0)],gems)
+        self.assertEqual(read(),ice)
+        for i in range(9):
+            old=g[i];g[i]=BLUE if i in (1,2,4,5) else SNOW
+            self.assertIsNone(read());g[i]=old
+
+    def test_gem_side_t(self):
+        from ice_auto import gem_side_t
+        for s in (0,1):
+            pts=[(345+43*s,y) for y in (812,855,898)]+[(388-43*s,855)]
+            g=(161,67,146,59,28)
+            pixels={(x+d,y-d):g for x,y in pts for d in (0,2)}
+            def read(a):return gem_side_t((322,797,88,120),362,867,a,lambda x,y:pixels.get((x,y),SNOW),[])
+            self.assertEqual(set(read(pts[::-1])[1]),{(s,0),(s,1),(s,2),(1-s,1)})
+            self.assertIsNone(read(pts[:3]+pts[:1]))
+            pixels[390-43*s,810]=(234,10,25,0,7)
+            self.assertIsNone(read(pts))
+
+    def test_vertical_l_edges(self):
+        from ice_auto import vertical_l_rect
+        for u in (0,1):
+            for v in (0,2):
+                b=(322,789,88,129);pt=(344+44*u,813+43*v)
+                self.assertEqual(vertical_l_rect(b,362,856,pt,u,v),b)
+                for bad in [(322,789,88,108),(322,789,96,129),(322,801,88,129)]:
+                    self.assertEqual(vertical_l_rect(bad,362,856,pt,u,v),(319,792,86,129))
+                self.assertEqual(vertical_l_rect(b,362,856,pt,1-u,v),(319,792,86,129))
+
+    def test_full_elbow_edges(self):
+        from ice_auto import full_elbow_rect
+        b=(301,789,131,129); pts=[(410,813),(367,898),(410,899)]
+        def read(a):return full_elbow_rect(362,854,[b],a,[(2,0),(1,2),(2,2)])
+        self.assertEqual(read(pts[::-1]),b)
+        self.assertEqual(read(pts[:2]+[(410,813)]),(298,790,129,129))
+
+    def test_shifted_center_diagonal(self):
+        from ice_auto import shifted_diagonal
+        pts={(611+d+43*k,856-d-43*k):((161,66,145,58,28) if not k else (234,9,26,0,5)) for k in (-1,0,1) for d in (0,-2)}
+        def read():return shifted_diagonal((545,832,87,86),603,854,(610.7,856.2),lambda x,y:pts.get((x,y),SNOW),[])
+        self.assertEqual(read()[1:],([(2,0),(1,1),(0,2)],[(1,1)]))
+        pts[652,815]=SNOW
+        self.assertIsNone(read())
+        pts[652,815]=pts[654,813];pts[568,813]=pts[654,813]
+        self.assertIsNone(read())
+
+    def test_vertical_pair_elbow(self):
+        from ice_auto import white_gem_grid23
+        for side in (0,1):
+            for end in (0,2):
+                x=588+43*side
+                pts={(x+d,y-d):(165,73,147,63,26) for d in (0,2) for y in (853,896)}
+                for d in (0,2):
+                    pts[x+d,810-d]=pts[1219-x+d,810+43*end-d]=(234,10,25,0,7)
+                def read(second=(x+1.6,855)):
+                    return white_gem_grid23((566,806,88,112),603,862,(x+.8,896.4),lambda a,b:pts.get((a,b),SNOW),[],second)
+                hit=read();self.assertEqual(hit[2],[(side,1),(side,2)])
+                self.assertEqual(set(hit[1]),{(side,0),(side,1),(side,2),(1-side,end)})
+                self.assertIsNone(read((x,896)))
+                pts[x+2,808]=SNOW;self.assertIsNone(read())
+
+    def test_two_gem_rectangle(self):
+        from ice_auto import white_gem_grid23
+        ice=(234,10,25,0,6);gem=(165,71,141,57,26)
+        for y,h,ty in [(806,112,862),(824,95,872)]:
+            pts={(588+43*u+d,y+h-108+43*v-d):gem if v==1 else ice for u in range(2) for v in range(3) for d in (0,2)}
+            def read(second=(589,856)):
+                return white_gem_grid23((566,y,88,h),603,ty,(632,855),lambda x,y:pts.get((x,y),SNOW),[],second)
+            self.assertEqual(read(),((567,y+h-129,86,129),[(i%2,i//2) for i in range(6)],[(0,1),(1,1)]))
+            self.assertIsNone(read((632,855)))
+            for xy in [(588,y+h-108),(633,y+h-24),(545,y+h-65),(631,y+h+21)]:
+                old=pts.get(xy,SNOW);pts[xy]=BLUE if old==SNOW else SNOW
+                self.assertIsNone(read());pts[xy]=old
+
+    def test_white_gem_grid23(self):
+        from ice_auto import white_gem_grid23
+        for u in (0,1):
+            cells=[(u,0),(0,1),(1,1),(1-u,2)]
+            pts={(588+43*i+d,810+43*j-d):((198,53,151,63,18) if j==0 else (234,10,25,0,6)) for i,j in cells for d in (0,2)}
+            def read(ty=866):return white_gem_grid23((566,798,88,120),603,ty,(588+43*u,811),lambda x,y:pts.get((x,y),SNOW),[])
+            for ty in (858,866,875):self.assertEqual(read(ty),((567,789,86,129),cells,[(u,0)]))
+            for xy in [(545,853),(674,853),(588,767),(631,939),(590,851),(588+43*u,810)]:
+                old=pts.get(xy,SNOW);pts[xy]=BLUE if old==SNOW else SNOW
+                self.assertIsNone(read());pts[xy]=old
+
+    def test_white_gem_four(self):
+        from ice_auto import white_gem_four
+        ice=(234,10,25,0,6); gem=(196,54,154,64,20)
+        pts={(610+d,788+i*43-d):gem if i==1 else ice for i in range(4) for d in (0,2)}
+        def read():return white_gem_four((588,786,45,153),603,862,(610,832),lambda x,y:pts.get((x,y),SNOW),[])
+        self.assertEqual(read(),((589,767,43,172),[(0,i) for i in range(4)],[(0,1)]))
+        for xy in [(610,745),(610,960),(567,831),(653,874),(612,872),(610,831)]:
+            old=pts.get(xy,SNOW);pts[xy]=ice if old==SNOW else SNOW
+            self.assertIsNone(read());pts[xy]=old
+
+    def test_blue_pair_snow_spot(self):
+        from ice_auto import blue_gem_pair
+        pts={(101+d,877-d):(186,42,172,67,30) for d in (0,3)}
+        pts.update({(144+d,834-d):BLUE for d in (0,3)})
+        pts[144,877]=(175,17,61,0,6);pts[147,874]=(176,16,60,0,6)
+        def read():return blue_gem_pair((79,835,62,63),121,858,(101,877),lambda x,y:pts.get((x,y),SNOW),[])
+        self.assertEqual(read()[1:],([(1,0),(0,1)],[(0,1)]))
+        for f in (BLUE,None,SNOW,(175,17,61,5,6),(175,17,61,0,10)):
+            pts[147,874]=f
+            self.assertIsNone(read())
+
+    def test_blue_corner_three(self):
+        from ice_auto import blue_corner_three
+        for u in (0,1):
+            x=589+43*u
+            pts={(x+d,877-d):(158,59,151,61,28) for d in (0,2)}
+            for d in (0,2):
+                pts[x+d,834-d]=pts[1221-x+d,877-d]=(187,21,85,0,10)
+            def read():return blue_corner_three((566,835,88,63),603,868,(x,877),lambda i,j:pts.get((i,j),SNOW),[])
+            self.assertEqual(read()[1:],([(u,0),(0,1),(1,1)],[(u,1)]))
+            pts[1221-x,834]=BLUE
+            self.assertIsNone(read())
+            pts[1221-x,834]=SNOW;pts[x+2,832]=SNOW
+            self.assertIsNone(read())
+
+    def test_blue_gem_pair(self):
+        from ice_auto import blue_gem_pair
+        for dx in (-43,43):
+            for dy in (-43,43):
+                ax=589 if dx>0 else 617
+                ay=876 if dy<0 else 832
+                box=(ax-(23 if dx>0 else 39),ay-(39 if dy<0 else 22),62,61)
+                pts={(ax+d,ay-d):(163,46,190,82,22) for d in (0,3)}
+                pts.update({(ax+dx+d,ay+dy-d):BLUE for d in (0,3)})
+                def read():return blue_gem_pair(box,603,ay,(ax,ay),lambda a,b:pts.get((a,b),SNOW),[])
+                result=read();self.assertEqual(result[2],[(int(dx<0),int(dy<0))]);self.assertIn(result[2][0],result[1])
+                for xy in [(ax,ay+dy),(ax+dx,ay),(ax+dx,ay-dy),(ax+dx+3,ay+dy-3)]:
+                    old=pts.get(xy,SNOW);pts[xy]=SNOW if old==BLUE else BLUE
+                    self.assertIsNone(read());pts[xy]=old
+
+    def test_missing_blue_column(self):
+        from ice_auto import missing_blue_column
+        pts={(123+d,855+43*v-d):((160,63,149,61,26) if v in (0,1) else (200,13,77,0,8)) for v in range(-2,3) for d in (0,-2)}
+        def read(local,anchors=((123,898),(123,855))):
+            return missing_blue_column(121,866,local,anchors,lambda x,y:pts.get((x,y),SNOW),[])
+        self.assertEqual(read([])[2],[(0,2),(0,3)])
+        self.assertEqual(read([(0,753,145,227)])[0],(102,748,43,215))
+        self.assertIsNone(read([(79,789,86,129)]))
+        self.assertIsNone(read([],[(123,855)]*2))
+        pts[166,855]=BLUE
+        self.assertIsNone(read([]))
+        pts[166,855]=SNOW;pts[121,771]=SNOW
+        self.assertIsNone(read([]))
+
+    def test_column5_real_edges(self):
+        from ice_auto import column5_rect
+        anchors=[(367,y) for y in (768,811,897,940)]
+        raw=(344,747,45,214)
+        def read(box,points=anchors):return column5_rect(362,854,[box],points)
+        self.assertEqual(read(raw),(344,747,45,215))
+        for b in [(344,747,70,214),(344,747,45,172),(344,762,45,214),(330,747,45,214)]:
+            self.assertEqual(read(b),(341,747,43,215))
+        self.assertEqual(read(raw,anchors+[(380,854)]),(341,747,43,215))
+
+    def test_middle_gem_diagonal(self):
+        rows=[[(234,11,25,0,8),(208,4,38,0,1),(207,2,39,0,1),(192,4,51,0,2),(180,80,122,50,24),(195,6,49,0,2),(178,7,59,0,2),(177,6,61,0,2),(234,11,26,0,8)],
+              [(237,14,22,0,8),(209,4,38,0,1),(207,2,39,0,1),(193,3,50,0,2),(186,86,115,49,23),(196,5,48,0,2),(179,7,58,0,2),(178,6,60,0,2),(237,13,22,0,8)]]
+        for mirror in (False,True):
+            pts={(319+43*(2-i%3 if mirror else i%3)+d,809+43*(i//3)-d):f for d,row in zip((0,3),rows) for i,f in enumerate(row)}
+            def read(anchor=(366,854)):
+                return recover_grid((292 if mirror else 344,832,88,85),362,864,lambda x,y:pts.get((x,y),SNOW),[],anchor)
+            cells=[(2,0),(1,1),(0,2)] if mirror else [(0,0),(1,1),(2,2)]
+            self.assertEqual(read(),((298,788,129,129),cells,[(1,1)]))
+            self.assertIsNone(read((385,854)))
+            for xy,f in [((362,809),BLUE),((365,849),SNOW),((405 if mirror else 319,809),SNOW)]:
+                old=pts[xy];pts[xy]=f
+                self.assertIsNone(read());pts[xy]=old
+
     def test_snow_diagonal_bottom(self):
         for cells in ([(2,0),(1,1),(0,2)],[(0,0),(1,1),(2,2)]):
             pts={(560+43*u+d,810+43*v-d):(234+d,11,25,0,7) for u,v in cells for d in (0,3)}
