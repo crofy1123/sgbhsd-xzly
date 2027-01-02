@@ -11,6 +11,32 @@ SNOW=(164,6,80,0,3)
 BLUE=(186,22,86,0,13)
 
 class Upgrade(unittest.TestCase):
+    def test_mixed_elbow_jewels(self):
+        from itertools import combinations
+        from ice_auto import snow_corner_elbow
+        cells={(0,0),(0,1),(0,2),(1,2),(2,2)}
+        for n in (2,3):
+            for gems in combinations(cells,n):
+                ice=cells-set(gems)
+                grid=[(188,41,173,68,23) if (u,v) in gems else BLUE if (u,v) in ice else SNOW for v in range(3) for u in range(3)]
+                plain=list(ice)+[(2,0)]
+                self.assertEqual(set(snow_corner_elbow(grid,plain,gems)),ice)
+                grid[2]=BLUE
+                self.assertIsNone(snow_corner_elbow(grid,plain,gems))
+
+    def test_three_gem_snow_corner(self):
+        from ice_auto import snow_corner_elbow
+        for x in (0,2):
+            for y in (0,2):
+                gems=[(x,1),(x,y),(1,y)]
+                ice=[(x,2-y),(2-x,y)]
+                grid=[(159,62,153,66,30) if (u,v) in gems else BLUE if (u,v) in ice else SNOW for v in range(3) for u in range(3)]
+                def read():return snow_corner_elbow(grid,ice+[(2-x,2-y)],gems)
+                self.assertEqual(set(read()),set(ice))
+                for i,old in enumerate(grid):
+                    grid[i]=BLUE if old==SNOW else SNOW
+                    self.assertIsNone(read());grid[i]=old
+
     def test_large_elbow_snow_corner(self):
         from ice_auto import snow_corner_elbow
         g=[(187,42,174,68,23),(200,7,46,0,2),(199,10,47,0,3),(186,21,86,0,11),(177,7,66,0,2),(175,8,67,0,2),(187,21,85,0,12),(187,21,85,0,12),(158,62,154,67,31)]
@@ -118,6 +144,32 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(read()[1:],([(1,0),(0,1)],[(0,1)]))
         for f in (BLUE,None,SNOW,(175,17,61,5,6),(175,17,61,0,10)):
             pts[147,874]=f
+            self.assertIsNone(read())
+
+    def test_blue_stem_t(self):
+        from ice_auto import blue_stem_t
+        pts={(x+d,833-d):BLUE for d in (0,2) for x in (568,611,654)}
+        for d in (0,2):
+            pts[611+d,876-d]=(162,44,191,83,24)
+            pts[611+d,919-d]=(146,17,88,0,4)
+        def read():return blue_stem_t((588,837,56,62),603,868,(611,876),lambda x,y:pts.get((x,y),SNOW),[])
+        self.assertEqual(read()[1:],([(0,0),(1,0),(2,0),(1,1)],[(1,1)]))
+        for k in ((568,833),(656,831),(568,876),(697,833),(611,919),(611,876)):
+            old=pts.get(k,SNOW);pts[k]=SNOW if k[1] in (833,831) and k[0]!=697 else BLUE
+            self.assertIsNone(read());pts[k]=old
+
+    def test_blue_gem_column2(self):
+        from ice_auto import blue_gem_column2
+        for row in (0,1):
+            top=812;ay=833+43*row
+            pts={(610+d,(876 if row==0 else 833)-d):BLUE for d in (0,2)}
+            pts[610,ay]=(186,39,158,63,21);pts[612,ay-2]=(187,39,160,62,19)
+            box=(588,top if row==0 else top+22,45,64)
+            def read():return blue_gem_column2(box,603,855,(610,ay),lambda x,y:pts.get((x,y),SNOW),[])
+            self.assertEqual(read()[1:],([(0,0),(0,1)],[(0,row)]))
+            pts[653,833]=BLUE
+            self.assertIsNone(read())
+            pts[653,833]=SNOW;pts[612,(876 if row==0 else 833)-2]=SNOW
             self.assertIsNone(read())
 
     def test_blue_corner_three(self):
@@ -468,9 +520,9 @@ class Upgrade(unittest.TestCase):
     def test_capacity_and_rollover(self):
         with TemporaryDirectory() as folder:
             root=Path(folder)
-            for cls,name,limit,record in [(LiveMemory,'ice_live.bin',2048,(1,1,0,0,0,0)),
-                    (GripBook,'ice_grips.bin',2048,(1,0,0,1)),
-                    (VisualMemory,'ice_vision.bin',8192,(1,2,1,*BLUE))]:
+            for cls,name,limit,record in [(LiveMemory,'ice_live.bin',8192,(1,1,0,0,0,0)),
+                    (GripBook,'ice_grips.bin',8192,(1,0,0,1)),
+                    (VisualMemory,'ice_vision.bin',32768,(1,2,1,*BLUE))]:
                 path=root/name
                 fmt=cls(path).fmt
                 self.assertEqual(FORMATS[name],(fmt.size,limit))

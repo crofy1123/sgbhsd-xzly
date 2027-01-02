@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 from PIL import ImageGrab
 import advice as plan
+import recovery
 from baseline import LIVE_LIMIT, GRIP_LIMIT, VISION_LIMIT
 
 
@@ -149,7 +150,7 @@ def snapshot(st):
     if not st:return None
     pieces=[]
     for p in st[1]:
-        item={k:p[k] for k in ('cells','box','gems','src','anchored','visual_edit','ref','means','sds') if k in p}
+        item={k:p[k] for k in ('cells','box','gems','src','anchored','visual_edit','recovery','ref','means','sds') if k in p}
         item['samples']=[[x,y,*f] for (x,y),f in p.get('samples',{}).items()]
         pieces.append(item)
     return dict(board=st[0],pieces=pieces,box=st[2])
@@ -537,14 +538,17 @@ def recover_grid(box,sx,ty,sample,audit,gem_anchor=None):
 
 
 def snow_corner_elbow(grid,plain,gems):
-    # 只校正两端宝石的大 L：唯一多出的对角必须是平滑背景，其他八格全部吻合。
-    if len(grid)!=9 or len(gems)!=2 or len(plain)!=4:return None
+    # 宝石可分布在大 L 任意实体格；只剔除九格纹理确认的孤立雪角。
+    if len(grid)!=9 or (len(gems),len(plain)) not in ((2,4),(3,3)):return None
     for x in (0,2):
         for y in (0,2):
             tips={(x,2-y),(2-x,y)}
-            ice={(x,y),(x,1),(1,y)}
-            if set(gems)!=tips or set(plain)!=ice|{(2-x,2-y)}:continue
-            kinds=['G' if (u,v) in tips else 'B' if (u,v) in ice else '.' for v in range(3) for u in range(3)]
+            middle={(x,y),(x,1),(1,y)}
+            jewels=set(gems)
+            if len(jewels)!=len(gems) or not jewels.issubset(tips|middle):continue
+            ice=(tips|middle)-jewels
+            if set(plain)!=ice|{(2-x,2-y)}:continue
+            kinds=['G' if (u,v) in jewels else 'B' if (u,v) in ice else '.' for v in range(3) for u in range(3)]
             if list(map(tile_kind,grid))==kinds:
                 return sorted(ice,key=lambda pt:(pt[1],pt[0]))
     return None
@@ -605,6 +609,48 @@ def white_gem_four(box,sx,ty,anchor,sample,audit):
         if not all(f and 224<=f[0]<=245 and 6<=f[1]<=22 and f[2]<45 and f[3]<=4 and 3<=f[4]<=16 for f in ice):return None
         if max(f[0] for f in ice)-min(f[0] for f in ice)>6:return None
     return (ax-21,top,43,172),[(0,i) for i in range(4)],[(0,row)]
+
+
+def blue_stem_t(box,sx,ty,anchor,sample,audit):
+    # 横梁边缘融入背景时，用下方宝石定位；两端都要有独立蓝冰证据。
+    bx,by,bw,bh=box
+    x,y=map(round,anchor)
+    if not (50<=bw<=90 and 55<=bh<=78 and abs(x-sx)<=10 and abs(y-21-ty)<=20
+            and abs(by+bh-y-22)<=6 and abs(bx+bw/2-x)<=12):return None
+    for d in (0,2):
+        def at(u,v):return sample(x+43*u+d,y+43*v-d)
+        grid=[at(u,v) for v in (-1,0) for u in (-1,0,1)]
+        outer=[at(u,-2) for u in (-1,0,1)]+[at(u,-1) for u in (-2,2)]
+        bottom=at(0,1)
+        audit.append((box,anchor,d,grid,outer,bottom))
+        if list(map(tile_kind,grid))!=['B','B','B','.','G','.']:return None
+        if any(tile_kind(f)!='.' for f in outer):return None
+        if tile_kind(bottom)!='.' and not (bottom and bottom[0]<170 and bottom[1]<=18 and bottom[3]<=4 and bottom[4]<=5):return None
+    return (x-64,y-64,129,86),[(0,0),(1,0),(2,0),(1,1)],[(1,1)]
+
+
+def blue_gem_column2(box,sx,ty,anchor,sample,audit):
+    # 窄框竖双格：宝石可在上端或下端，另一格必须是蓝冰。
+    x,y,w,h=box
+    ax,ay=map(round,anchor)
+    if not (39<=w<=49 and 54<=h<=76 and abs(ax-x-w/2)<=8 and abs(ax-sx)<=29):return None
+    hits=[]
+    for row in (0,1):
+        top=ay-21-43*row
+        edge=y if row==0 else y+h
+        if abs(edge-(top if row==0 else top+86))>7 or abs(top+43-ty)>20:continue
+        rect=(ax-21,top,43,86)
+        cells=[(0,0),(0,1)]; jewels=[(0,row)]
+        for d in (0,2):
+            grid=[sample(ax+d,top+21+43*v-d) for v in range(2)]
+            sides=[sample(ax+d+43*u,top+21+43*v-d) for u in (-1,1) for v in range(2)]
+            ends=[sample(ax+d,top+21+43*v-d) for v in (-1,2)]
+            audit.append((box,anchor,row,d,grid,sides,ends))
+            if grid_shape(grid,1,2)!=(cells,jewels):break
+            if any(tile_kind(f)!='.' for f in sides):break
+            if not all(f and f[0]<=222 and f[1]<=18 and f[3]<=4 and f[4]<=5 for f in ends):break
+        else:hits.append((rect,cells,jewels))
+    return hits[0] if len(hits)==1 else None
 
 
 def blue_corner_three(box,sx,ty,anchor,sample,audit):
@@ -802,12 +848,14 @@ def recognize(img,why=None,expected=None,vision=None):
                 boxes[idx]=rect
     # 宝石不是白色：先按宝石中心和整格纹理复核，避免白块候选裁掉两翼。
     anchored_cards={}
+    recovered={};slot_anchors={}
     gem_regions={}
     for sx in (121,362,603):
         _,_,stats,centroids=cv2.connectedComponentsWithStats(gem[ty-108:ty+109,sx-111:sx+111].astype(np.uint8))
         gem_regions[sx]=int(max(stats[1:,4],default=0))
         anchors=[(cx+sx-111,cy+(ty-108)) for (_,_,ww,hh,area),(cx,cy) in zip(stats[1:],centroids[1:])
                  if area>=100 and 12<=ww<=36 and 12<=hh<=36]
+        slot_anchors[sx]=anchors
         # 单张偏心残框会带偏托盘扫描范围。直接验证两个可能端点，
         # 不依赖整槽连通域数量；仍要求两次九宫格采样都吻合。
         if len(boxes)==1:
@@ -825,6 +873,26 @@ def recognize(img,why=None,expected=None,vision=None):
         # 只剩一张牌时，雪地吞掉白冰上沿会带偏 ty。以中间宝石独立校准竖三格。
         local=[b for b in boxes if abs(b[0]+b[2]/2-sx)<111]
         # 上沿可能缺失。底边只用于分配行号，再用所有宝石独立反推中心。
+        # 三颗宝石围绕底角时，残框可能把上端蓝冰整格裁掉。按底边复核完整九格。
+        if len(local)==1 and len(anchors)==3 and 125<=local[0][2]<=134 and 85<=local[0][3]<=113:
+            lx,ly,lw,lh=local[0]
+            cx,cy=round(lx+lw/2),ly+lh-64
+            for side in (0,2):
+                jewels=[(side,1),(side,2),(1,2)]
+                if abs(cx-sx)>10 or abs(cy-ty)>19 or not all(
+                        sum(abs(ax-cx-43*(u-1))<=6 and abs(ay-cy-43*(v-1))<=6 for ax,ay in anchors)==1
+                        for u,v in jewels):continue
+                ice=[(side,0),(2-side,2)]
+                grids=[[tile_features(gray,hsv,gem,cx+43*(u-1)+d,cy+43*(v-1)-d)
+                        for v in range(3) for u in range(3)] for d in (0,2)]
+                diagnostics.setdefault('clipped_blue_elbow',[]).append((local[0],grids))
+                if all(snow_corner_elbow(g,ice+[(2-side,0)],jewels)==ice for g in grids):
+                    rect=(lx,cy-65,lw,129)
+                    anchored_cards[sx]=(rect,ice+jewels,jewels)
+                    boxes[boxes.index(local[0])]=rect
+                    if len(boxes)==1:ty=cy
+                    break
+            if sx in anchored_cards:continue
         if len(local)==1 and len(anchors)==4:
             full=gem_side_t(local[0],sx,ty,anchors,lambda a,b:tile_features(gray,hsv,gem,a,b),
                             diagnostics.setdefault('gem_side_t',[]))
@@ -873,7 +941,13 @@ def recognize(img,why=None,expected=None,vision=None):
                 audit=diagnostics.setdefault('grid_probes',{}).setdefault(sx,[])
                 try:
                     probe=lambda a,b:tile_features(gray,hsv,gem,a,b)
-                    hit=shifted_diagonal(local[0],sx,ty,anchors[0],probe,audit)
+                    tip=recovery.white_tip(local[0],sx,ty,anchors[0],probe,tile_kind,audit,
+                        getattr(vision,'recovery',None),getattr(vision,'key',None))
+                    if tip:
+                        hit=tip[:3];recovered[sx]=tip[3]
+                        diagnostics.setdefault('adaptive',{})[sx]=(local[0],tip[0],tip[3])
+                    else:
+                        hit=shifted_diagonal(local[0],sx,ty,anchors[0],probe,audit)
                     if not hit and 17<=abs(lx+lw/2-sx)<=26:
                         hit=recover_grid(local[0],sx,ty,probe,audit,anchors[0])
                 except ValueError as exc:
@@ -923,7 +997,11 @@ def recognize(img,why=None,expected=None,vision=None):
                     ty=four[0][1]+86
                     continue
             probe=lambda a,b:tile_features(gray,hsv,gem,a,b)
-            pair=blue_corner_three(local[0],sx,ty,anchors[0],probe,diagnostics.setdefault('blue_corner_probes',[]))
+            pair=blue_stem_t(local[0],sx,ty,anchors[0],probe,diagnostics.setdefault('blue_stem_t',[]))
+            if not pair:
+                pair=blue_gem_column2(local[0],sx,ty,anchors[0],probe,diagnostics.setdefault('blue_column2_probes',[]))
+            if not pair:
+                pair=blue_corner_three(local[0],sx,ty,anchors[0],probe,diagnostics.setdefault('blue_corner_probes',[]))
             if not pair:
                 pair=blue_gem_pair(local[0],sx,ty,anchors[0],probe,diagnostics.setdefault('blue_pair_probes',[]))
             if pair:
@@ -1444,6 +1522,36 @@ def recognize(img,why=None,expected=None,vision=None):
         if any(abs(patch.mean()-means.mean())<7 and abs(patch.std()-texture.mean())<2 for patch in adjacent):
             continue
         boxes.append(rect)
+    # 专有规则未确认的槽位：使用实测宝石重建，不使用预期形状补牌。
+    if trace_sink:diagnostics['anchor_scan']=dict(ty=ty,anchors=slot_anchors)
+    for sx,anchors in slot_anchors.items():
+        if sx in anchored_cards or not anchors:continue
+        local=[b for b in boxes if abs(b[0]+b[2]/2-sx)<111]
+        if len(local)>1:continue
+        source=local[0] if local else None
+        try:
+            sample=lambda u,v:tile_features(gray,hsv,gem,u,v)
+            book=getattr(vision,'recovery',None);level=getattr(vision,'key',None)
+            repair=recovery.diagonal_glint(source,sx,ty,anchors,sample,tile_kind,
+                lambda u,v:gem[v+12:v+20,u-15:u+15].mean()<.08,book,level)
+            if not repair:
+                audit=diagnostics.setdefault('adaptive_probes',{}).setdefault(sx,[]) if trace_sink else None
+                repair=recovery.reconstruct(source,sx,ty,anchors,sample,tile_kind,grid_shape,book,level,audit)
+                if not repair:
+                    repair=recovery.blue_snow(source,sx,ty,anchors,sample,tile_kind,book,level,audit)
+                if not repair and len(boxes)==1:
+                    repair=recovery.white_column(source,sx,ty,anchors,sample,tile_kind,book,level,audit)
+        except ValueError as exc:
+            return reject(f'{exc}，槽位 {sx}')
+        if not repair:continue
+        rect,cells,jewels,info=repair
+        if expected and bd==expected[0] and expected[1] and tuple(sorted(cells)) not in expected[1]:
+            return reject(f'自适应纠错与余牌冲突，槽位 {sx}')
+        if source:boxes.remove(source)
+        boxes.append(rect)
+        anchored_cards[sx]=(rect,cells,jewels)
+        recovered[sx]=info
+        diagnostics.setdefault('adaptive',{})[sx]=(source,rect,info)
     boxes.sort()
     diagnostics['boxes']=boxes
     def slot_grid(sx,mid):
@@ -1512,13 +1620,23 @@ def recognize(img,why=None,expected=None,vision=None):
                 anchored_cards[sx]=hit
                 b=rect; bx,by,bw,bh=b
         # 缩放后弱边缘可能整行丢失。以槽位为中心，独立检查深蓝实体格。
-        if sx not in anchored_cards and (abs(by+bh/2-ty)>10 or abs(bh-43*round(bh/43))>12):
+        # 宝石跨越完整外框的行列时，邻槽残框造成的中心漂移不应触发灰度重裁。
+        anchors_here=slot_anchors[sx]
+        full_span=(len(anchors_here)>=2 and abs(bw-round(bw/43)*43)<=5 and abs(bh-round(bh/43)*43)<=5
+                   and all(abs(edge-target)<=7 for edge,target in (
+                       (min(a for a,_ in anchors_here),bx+21),(max(a for a,_ in anchors_here),bx+bw-22),
+                       (min(b for _,b in anchors_here),by+21),(max(b for _,b in anchors_here),by+bh-22))))
+        if sx not in anchored_cards and not full_span and (abs(by+bh/2-ty)>10 or abs(bh-43*round(bh/43))>12):
             sizes=[]
             for cols in range(1,6):
                 for rows in range(1,6):
                     rect=(round(sx-21.5*cols),round(ty-21.5*rows),43*cols,43*rows)
                     q=plan.read_block(gray,rect,ratio=.95,sd_min=6)
                     if not q or (q['w'],q['h'])!=(cols,rows):
+                        continue
+                    # 深蓝候选不能裁掉原框内已确认的宝石中心。
+                    rx,ry,rw,rh=rect
+                    if any(not (rx<=ax<rx+rw and ry<=ay<ry+rh) for ax,ay in slot_anchors[sx]):
                         continue
                     if all(179<=q['means'][v][u]<=192 and 7<=q['sds'][v][u]<=13 for u,v in q['cells']):
                         sizes.append((q['n'],rect))
@@ -1588,7 +1706,7 @@ def recognize(img,why=None,expected=None,vision=None):
             if sx in anchored_cards:
                 rect,full,gems=anchored_cards[sx]
                 plain=[cell for cell in full if cell not in gems]
-            if (cols==rows==3 and sx not in anchored_cards and len(gems)==2 and len(plain)==4
+            if (cols==rows==3 and sx not in anchored_cards and (len(gems),len(plain)) in ((2,4),(3,3))
                     and abs(bw-129)<=5 and abs(bh-129)<=5):
                 grid=[tile_features(gray,hsv,gem,round(bx+(u+.5)*bw/3),round(by+(v+.5)*bh/3))
                       for v in range(3) for u in range(3)]
@@ -1618,6 +1736,7 @@ def recognize(img,why=None,expected=None,vision=None):
                        h=max(v for u,v in cells)+1,box=b,ref=200,gems=gems)
         if sx in anchored_cards:
             p['anchored']=True
+            if sx in recovered:p['recovery']=recovered[sx]
         # 不允许托盘中清晰可见的宝石落在识别框之外。
         outside=int(gem[ty-107:ty+108,sx-110:sx+110].sum())-int(
             gem[max(ty-107,by):min(ty+108,by+bh),max(sx-110,bx):min(sx+110,bx+bw)].sum())
@@ -2085,6 +2204,9 @@ def same_view(a,b):
         return False
     def near(u,v):
         return all(abs(x-y)<=3 for x,y in zip(u,v))
+    if any(p.get('recovery') for p in a[1]+b[1]):
+        if any(p.get('recovery')!=q.get('recovery') or set(p.get('gems',()))!=set(q.get('gems',()))
+               or not near(p['box'],q['box']) for p,q in zip(a[1],b[1])):return False
     return near(a[2],b[2]) and all(p['cells']==q['cells'] and near(p['src'],q['src'])
                                     for p,q in zip(a[1],b[1]))
 
@@ -2234,6 +2356,14 @@ class Checkpoint:
                 and st[0]==expected[0] and st[0]!=d['board']):
             remaining=[(i,p) for i,p in enumerate(old) if i!=d['index']]
             changed=[(i,p,q) for (i,p),q in zip(remaining,st[1]) if set(p['cells'])!=set(q['cells'])]
+            # 旧版右槽漏掉白冰端点。仅接受同槽、原盘预测完全匹配且另一牌未变的已落子断点。
+            if len(changed)==1 and all(q.get('box') and abs(q['box'][0]+q['box'][2]/2-(121+241*i))<=11
+                                       for (i,_),q in zip(remaining,st[1])):
+                _,p,q=changed[0]
+                if (q.get('anchored') and q['box'][2:]==(129,129) and q.get('recovery',{}).get('mode')=='white_tip'
+                        and q.get('gems') in ([(0,0)],[(2,2)])
+                        and set(p['cells'])=={(0,0),(1,1)} and set(q['cells'])=={(0,0),(1,1),(2,2)}):
+                    return 'misread_applied'
             if len(changed)==1 and all(q.get('box') and abs(q['box'][0]+q['box'][2]/2-(121+241*i))<=6
                                        for (i,_),q in zip(remaining,st[1])):
                 _,p,q=changed[0]
@@ -2392,7 +2522,7 @@ def first_hand(desktop,initial):
             centers=sorted(p['box'][0]+p['box'][2]/2 for p in st[1])
             if all(abs(a-b)<=20 for a,b in zip(centers,(121,362,603))):
                 streak=streak+1 if same_view(prev,st) else 1
-                if streak>=3:
+                if streak>=max(3,repair_frames(st)):
                     return st
                 prev=st
                 continue
@@ -2402,8 +2532,15 @@ def first_hand(desktop,initial):
     raise SystemExit('首手未完整识别，已保留诊断截图，未落子')
 
 
+def repair_frames(st):
+    scores=[p['recovery']['score'] for p in st[1] if p.get('recovery')]
+    if not scores:return 2
+    return 3 if min(scores)>=98 else 4 if min(scores)>=95 else 5
+
+
 def stable(desktop,expected=None):
     prev=None
+    streak=0
     causes=Counter()
     for _ in range(22 if expected else 10):
         why=[]
@@ -2418,10 +2555,11 @@ def stable(desktop,expected=None):
             diff=[f'r{r+1}c{c+1}' for r in range(8) for c in range(8) if st[0][r][c]!=expected[0][r][c]] if st and expected else None
             trace('frame',attempt=_+1,expected=expected[0] if expected else None,left=list(expected[1].elements()) if expected else None,diff=diff,why=why,matched=bool(st and (not expected or matches(st,expected))),stable=same_view(st,prev))
         if st and (expected is None or matches(st,expected)):
-            if same_view(st,prev):
+            streak=streak+1 if same_view(st,prev) else 1
+            if streak>=repair_frames(st):
                 return st
             prev=st
-            causes['等待连续两帧一致']+=1
+            causes['等待连续多帧一致']+=1
         else:
             if st and st[0]!=expected[0]:
                 diff=[f'r{r+1}c{c+1}' for r in range(8) for c in range(8) if st[0][r][c]!=expected[0][r][c]]
@@ -2616,6 +2754,35 @@ def grip_inside(box,p,cell,src):
             abs(u-cell[0]-.5)<=.35 and abs(v-cell[1]-.5)<=.35)
 
 
+def recovery_feedback(vision,before,p,after,expected):
+    # 只评估被实际拖动的牌。消行、偏移、抓空和未决结果不能当作形状标签。
+    info=p.get('recovery')
+    if not info or vision.key is None or not after:return
+    old,new=bits(before[0]),bits(after[0])
+    if old & ~new or old==new:return
+    added=[(i%8,i//8) for i in range(64) if ((new^old)>>i)&1]
+    x0=min(x for x,y in added);y0=min(y for x,y in added)
+    truth={(x-x0,y-y0) for x,y in added}
+    if not valid_shape(truth,max(x for x,y in truth)+1,max(y for x,y in truth)+1):return
+    if expected[1]:
+        remaining=[q for q in before[1] if q is not p]
+        if len(remaining)!=len(after[1]) or shapes(after[1])!=expected[1]:return
+        for q,r in zip(remaining,after[1]):
+            if set(q['cells'])!=set(r['cells']) or set(q.get('gems',()))!=set(r.get('gems',())):return
+            if abs(q['box'][0]-r['box'][0])>12:return
+    elif len(after[1])!=3:return
+    ok=truth==set(p['cells'])
+    if ok!=matches(after,expected):return
+    if not ok and any(set(q['cells'])==truth for q in before[1] if q is not p):return
+    event=recovery.code((old,new,info['pattern']))
+    try:
+        if vision.recovery.record(vision.key,info['pattern'],event,ok):
+            trace('recovery_feedback',repair=info,accepted=ok,actual=sorted(truth))
+            print('纠错学习：',info['mode'],'已验证' if ok else '形状不符，已降权',flush=True)
+    except OSError as exc:
+        print('纠错经验保存失败，保留原文件',exc,flush=True)
+
+
 def try_drag(desktop,st,p,dst,expected,book,limit):
     index=next(i for i,q in enumerate(st[1]) if q is p)
     original=p
@@ -2633,6 +2800,13 @@ def try_drag(desktop,st,p,dst,expected,book,limit):
                 raise SystemExit('操作前画面变化，取消拖动')
         cell=(key[1]%5,key[1]//5)
         p=fresh[1][index]
+        if p.get('recovery') or original.get('recovery'):
+            if (not p.get('recovery') or not original.get('recovery') or
+                    any(p['recovery'][k]!=original['recovery'][k] for k in ('pattern','grid'))):
+                cp_reason='操作前纠错证据发生变化'
+                desktop.cp.fault(cp_reason)
+                raise SystemExit(cp_reason)
+            print('自适应纠错复核通过：',p['recovery']['mode'],'证据分',p['recovery']['score'],flush=True)
         src=tuple(v+new-old for v,new,old in zip(src,p['points'][cell],original['points'][cell]))
         if not grip_inside(fresh[2],p,cell,src):
             trace('invalid_grip',src=src,cell=cell,source=snapshot(fresh))
@@ -2728,6 +2902,8 @@ def run(args):
         if history and not args.no_vision:
             name='ice_vision_levels.bin' if args.level is not None else 'ice_vision.bin'
             vision=desktop.vision=VisualMemory(data_dir.joinpath(name))
+            vision.recovery=recovery.RecoveryBook(data_dir/'ice_recovery.bin')
+            print('自适应纠错已启用，已有实盘反馈',len(vision.recovery.rows),flush=True)
             vision.select(cp.data['key'] if resuming else args.level if args.level is not None else args.resume_key)
             print('视觉学习已启用，已有样本',len(vision.rows),flush=True)
     if desktop and args.stop_at:
@@ -2840,6 +3016,8 @@ def run(args):
         if vision:
             vision.select(history.key)
             for j,q in enumerate(ps,1):
+                if 'recovery' in q:
+                    print(recovery.message(j,q['recovery']),flush=True)
                 if 'visual_edit' in q:
                     print('视觉复核修正：第',j,'块，格',q['visual_edit'],flush=True)
         if cp:
@@ -2881,6 +3059,7 @@ def run(args):
         verified=try_drag(desktop,st,p,dst,expected,book,args.drag_retries+1)
         trace('outcome',checkpoint=cp.data,observed=snapshot(verified),classification=cp.classify(verified) if verified else 'unconfirmed')
         if vision and verified:
+            recovery_feedback(vision,st,p,verified,expected)
             vision.record(st,p,verified,expected)
         count+=1
 
